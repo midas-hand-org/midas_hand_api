@@ -206,7 +206,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         rig.close()
         print(f"\n{completed} strikes -> {ctx.run_dir}")
         if completed:
-            print("Now run: python -m experiments.health_check --phase post_impact")
+            print("Now run the post-impact dial battery:")
+            print("  sha256sum ~/.midas_hand/config.yaml   # must match baseline")
+            print("  python -m experiments.repeatability --phase post_impact --digit index")
+            print("  python -m experiments.repeatability --phase post_impact --digit thumb")
     return 0
 
 

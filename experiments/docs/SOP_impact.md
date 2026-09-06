@@ -177,8 +177,9 @@ for n = 30, so the detectable total drift is `1.27 σ_r`:
 | 0.001 rad | 0.067 mm |
 | 0.002 rad | 0.134 mm |
 
-**Measure σ_r first:** 10 "sham" settle-to-settle repeats with no strike, before
-the run. Then the claim is bounded rather than bare:
+**σ_r is measured for you:** `campaign.py` derives it from the scatter of the
+per-strike residuals themselves, so no separate sham block is needed. Then the
+claim is bounded rather than bare:
 
 > Cumulative joint offset over 30 impacts at 0.086 J was −0.0004 ± 0.0013 rad
 > (fitted slope × N, 95 % CI), i.e. below 0.07 mm at the fingertip; the
@@ -192,7 +193,8 @@ fixed software zero.
 ## 8. Afterwards
 
 ```bash
-python -m experiments.health_check --phase post_impact
+python examples/smoke_test.py
+sha256sum ~/.midas_hand/config.yaml   # must still match the baseline hash
 python -m experiments.repeatability --phase post_impact --digit index
 python -m experiments.repeatability --phase post_impact --digit thumb
 ```

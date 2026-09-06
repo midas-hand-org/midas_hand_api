@@ -1,4 +1,4 @@
-# SOP — Health-check battery
+# SOP — Repeatability and backlash battery
 
 Run **unchanged** at three time points: `baseline`, `post_endurance`, `post_impact`.
 Using one battery at three times is what makes the endurance and impact results
@@ -41,60 +41,43 @@ hard stops, adding wear to an experiment whose purpose is to measure wear.
 
 ---
 
-## 1. Thermal conditioning (mandatory)
+## 1. Integrity check
 
-Actuator friction, controller behaviour and encoder offset all move with
-temperature. A cold baseline compared against a hot post-endurance check is
-confounded before the first reading.
-
-> **Every health check begins with all 13 motors at 32 ± 2 °C.**
-
-- From cold: a 10-minute no-object cycling warm-up.
-- From hot (after the endurance run): **30–45 min of passive cooling**.
-
-Temperature resolution is 1 °C, so ±2 °C is the tightest defensible band.
-`health_check.py` refuses to proceed outside it unless you pass
-`--skip-thermal-gate`, in which case report the temperatures in the paper.
-
----
-
-## 2. Integrity and hard-stop drift
+Three lines, at **every** time point. The hash is the load-bearing part: it is
+what lets you prove nobody re-homed between baseline and post-endurance, which
+is the assumption the whole before/after comparison rests on.
 
 ```bash
-python -m experiments.health_check --phase baseline --operator <initials>
+python examples/smoke_test.py
+sha256sum ~/.midas_hand/config.yaml | tee -a ~/midas_experiments/calibration_log.txt
+date >> ~/midas_experiments/calibration_log.txt
 ```
 
-> **The dry-homing battery is off by default and should stay off.** Its repeat
-> spread is about 0.5 deg (~7 encoder counts), larger than any wear plausible
-> over 31k cycles, so it cannot resolve what it exists to measure. It detects a
-> hard stop by a current threshold, so any incidental contact between fingers
-> reads as a stop -- in practice this produced two spurious multi-degree "drifts"
-> in two consecutive runs. And it costs 39 deliberate hard-stop impacts per time
-> point, 117 across the campaign, in an experiment whose subject is wear. A
-> slipped horn or a worn stop shows up as a step in open-pose tracking error in
-> `cycles.csv`: continuously, at encoder resolution, at no cost.
+`smoke_test.py` already covers ping, `verify_models()` and hardware error
+status. If the hash is identical across all three time points, the comparison is
+valid; if it changed, the hand was re-homed and the campaign restarts.
 
-This records ping/model/hardware-error/torque state, bus voltage and
-temperature, checks the calibration SHA-256, gates on temperature, then runs the
-**dry-homing battery**: each hard stop is re-found and compared against the
-pinned offset *without* applying or saving it.
+## 2. Thermal conditioning
 
-The drift `Δᵢ` is the one metric in this battery that sees wear **distal to the
-encoder** — hard-stop wear, horn slip on the spline, creep of the printed stop.
-Expect a noise floor of a few encoder counts (0.09°–0.29°); the 3 repeats
-measure that floor rather than assuming it.
+Actuator friction, controller behaviour and encoder offset all move with
+temperature, so a cold baseline compared against a hot post-endurance check is
+confounded before the first reading is taken.
 
-Notes:
-- Motor 9 (middle MCP abduct) requires motor 8 at −90° first; the homing module
-  handles this.
-- Motor 3 (thumb CMC roll) has `cad_offset = 0.0`. **Verify it has a real hard
-  stop** before including it, or the routine will run its full timeout.
-- The battery applies **39 controlled hard-stop contacts per time point**.
-  Disclose this in the paper; it is applied identically at all three points.
-- Fixture the hand in the **same orientation** every time: mode switching briefly
-  disables torque, so gravity must not move the joints during the transition.
+Aim to take every battery from a **similar** thermal state. From cold, cycle the
+hand for ~10 minutes first; after the endurance run, allow **30–45 minutes** of
+passive cooling from ~49 °C. Record the temperatures either way and report them
+in the caption — matching the two conditions matters far more than hitting any
+particular number, and temperature resolution is only 1 °C.
 
----
+> **Dry homing is not part of this battery.** Re-deriving the hard stops sounds
+> like a wear metric, but its repeat spread is ~0.5 deg (about 7 encoder
+> counts), larger than any wear plausible over 31k cycles. It detects a stop by
+> a current threshold, so any incidental contact between fingers reads as a
+> stop: in practice that produced two spurious multi-degree "drifts" in two
+> consecutive runs. And it costs 39 hard-stop impacts per time point in an
+> experiment whose subject is wear. A slipped horn or a worn stop appears as a
+> step in open-pose tracking error in `cycles.csv` — continuously, at encoder
+> resolution, for free.
 
 ## 3. Dial battery — index, then thumb
 

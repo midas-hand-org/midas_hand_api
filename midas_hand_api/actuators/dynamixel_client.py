@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from . import control_table as ct
+from .comm_stats import CommStats, RateLimitedLogger
 
 
 Number = Union[int, float]
@@ -222,6 +223,9 @@ class DynamixelClient:
 
         self.port_handler = self.dxl.PortHandler(port)
         self.packet_handler = self.dxl.PacketHandler(ct.PROTOCOL_VERSION)
+        self.stats = CommStats()
+        self.last_read_ok = True
+        self._log_limiter = RateLimitedLogger(interval_s=1.0)
         self._sync_writers: Dict[Tuple[int, int], object] = {}
         self._pos_reader = DynamixelReader(
             self, self.motor_ids, ct.ADDR_PRESENT_POSITION, ct.LEN_PRESENT_POSITION
@@ -237,6 +241,14 @@ class DynamixelClient:
         )
         self._pos_vel_cur_reader = DynamixelReader(
             self, self.motor_ids, ct.ADDR_PRESENT_CURRENT, ct.LEN_PRESENT_POS_VEL_CUR
+        )
+        # Present Input Voltage(144, 2B) and Present Temperature(146, 1B) are
+        # contiguous, so one 3-byte sync read covers both.
+        self._volt_temp_reader = DynamixelReader(
+            self,
+            self.motor_ids,
+            ct.ADDR_PRESENT_INPUT_VOLTAGE,
+            ct.LEN_PRESENT_VOLT_TEMP,
         )
         self.OPEN_CLIENTS.add(self)
 
@@ -303,7 +315,10 @@ class DynamixelClient:
                     message = f"[Motor ID {dxl_id}] {message}"
                 if context:
                     message = f"{context}: {message}"
-                logging.warning(message)
+                self.stats.alerts += 1
+                self._log_limiter.log(
+                    logging.WARNING, ("alert", context, dxl_id), "%s", message
+                )
                 return True
             error_message = self.packet_handler.getRxPacketError(dxl_error)
 
@@ -314,7 +329,10 @@ class DynamixelClient:
             error_message = f"[Motor ID {dxl_id}] {error_message}"
         if context:
             error_message = f"{context}: {error_message}"
-        logging.error(error_message)
+        self.stats.record_comm_result(comm_result)
+        self._log_limiter.log(
+            logging.ERROR, ("error", context, comm_result), "%s", error_message
+        )
         return False
 
     def ping(
@@ -382,12 +400,14 @@ class DynamixelClient:
         self.check_connected()
         errored = []
         for motor_id in motor_ids:
+            self.stats.writes += 1
             comm_result, dxl_error = self.packet_handler.write1ByteTxRx(
                 self.port_handler, int(motor_id), int(address), int(value)
             )
             if not self.handle_packet_result(
                 comm_result, dxl_error, int(motor_id), "write_byte"
             ):
+                self.stats.write_failures += 1
                 errored.append(int(motor_id))
         return errored
 
@@ -440,9 +460,11 @@ class DynamixelClient:
             sync_writer.clearParam()
             raise OSError(f"Could not add sync-write params for IDs {errored}")
 
+        self.stats.writes += 1
         comm_result = sync_writer.txPacket()
         sync_writer.clearParam()
         if not self.handle_packet_result(comm_result, context="sync_write"):
+            self.stats.write_failures += 1
             raise OSError("Dynamixel sync_write failed")
 
     def write_desired_pos(
@@ -486,6 +508,70 @@ class DynamixelClient:
         pos = pos_raw * self.pos_scale
         return pos, vel, cur
 
+    def read_volt_temp(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Return (bus voltage in volts, temperature in deg C) for all motors.
+
+        Both come from one sync read because Present Input Voltage(144) and
+        Present Temperature(146) are contiguous. Temperature has 1 deg C
+        resolution and updates slowly, so polling faster than ~1 Hz buys
+        nothing and steals bus bandwidth from the control loop.
+        """
+
+        volt_raw, temp_raw = self._volt_temp_reader.read_fields(
+            (
+                (ct.ADDR_PRESENT_INPUT_VOLTAGE, ct.LEN_PRESENT_INPUT_VOLTAGE, 2),
+                (ct.ADDR_PRESENT_TEMPERATURE, ct.LEN_PRESENT_TEMPERATURE, 1),
+            )
+        )
+        # Both registers are unsigned; read_fields sign-extends, so undo that
+        # for any value that only looks negative.
+        volts = np.where(volt_raw < 0, volt_raw + (1 << 16), volt_raw) * (
+            ct.XM335_T323_VOLTAGE_UNIT_V
+        )
+        temps = np.where(temp_raw < 0, temp_raw + (1 << 8), temp_raw).astype(np.float64)
+        return volts, temps
+
+    def read_temperature(self) -> np.ndarray:
+        """Return actuator temperatures in deg C (1 deg C resolution)."""
+        return self.read_volt_temp()[1]
+
+    def read_voltage(self) -> np.ndarray:
+        """Return actuator bus voltages in volts."""
+        return self.read_volt_temp()[0]
+
+    def set_bus_watchdog(self, period_s: Optional[float]) -> None:
+        """Arm or disarm the actuator-side Bus Watchdog(98).
+
+        When armed, a motor stops moving if no goal value is written within
+        ``period_s``. Note it stops *motion* only -- torque stays enabled, so
+        this is not thermal protection -- and it is reset by writing a goal
+        value, so a loop that holds a constant position must keep rewriting the
+        goal to avoid tripping it. Pass ``None`` or 0 to disarm.
+        """
+
+        if period_s is None or period_s <= 0:
+            raw = 0
+        else:
+            raw = max(1, min(127, int(round(period_s / ct.BUS_WATCHDOG_UNIT_S))))
+        self.sync_write(
+            self.motor_ids, [raw] * len(self.motor_ids),
+            ct.ADDR_BUS_WATCHDOG, ct.LEN_BUS_WATCHDOG,
+        )
+
+    def set_return_delay_time_us(self, delay_us: float = 0.0) -> None:
+        """Set Return Delay Time(9), in microseconds, for every motor.
+
+        The factory default is 250 counts = 500 us of dead time per reply,
+        which dominates the achievable sync-read rate. This is an EEPROM
+        register, so torque must be disabled first.
+        """
+
+        raw = max(0, min(254, int(round(delay_us / ct.RETURN_DELAY_UNIT_US))))
+        self.sync_write(
+            self.motor_ids, [raw] * len(self.motor_ids),
+            ct.ADDR_RETURN_DELAY_TIME, ct.LEN_RETURN_DELAY_TIME,
+        )
+
     def __enter__(self) -> "DynamixelClient":
         self.connect()
         return self
@@ -521,6 +607,7 @@ class DynamixelReader:
 
     def read_block(self, retries: int = 1) -> np.ndarray:
         self.client.check_connected()
+        self.client.stats.reads += 1
         success = False
         while retries >= 0 and not success:
             if hasattr(self.operation, "fastSyncRead"):
@@ -530,12 +617,24 @@ class DynamixelReader:
             success = self.client.handle_packet_result(comm_result, context="read")
             retries -= 1
 
+        self.client.last_read_ok = success
         if not success:
+            # Returning the cache keeps transient drops from crashing callers,
+            # but the sample is NOT fresh -- count it so long runs can report it.
+            self.client.stats.read_failures += 1
+            self.client.stats.stale_returns += 1
             return self._data.copy()
 
         for index, motor_id in enumerate(self.motor_ids):
             if not self.operation.isAvailable(int(motor_id), self.address, self.size):
-                logging.error("Sync read data unavailable for motor ID %s", motor_id)
+                self.client.stats.record_unavailable(motor_id)
+                self.client.last_read_ok = False
+                self.client._log_limiter.log(
+                    logging.ERROR,
+                    ("unavailable", motor_id),
+                    "Sync read data unavailable for motor ID %s",
+                    motor_id,
+                )
                 continue
             self._data[index] = int(
                 self.operation.getData(int(motor_id), self.address, self.size)
@@ -558,6 +657,7 @@ class DynamixelReader:
         """
 
         self.client.check_connected()
+        self.client.stats.reads += 1
         success = False
         while retries >= 0 and not success:
             if hasattr(self.operation, "fastSyncRead"):
@@ -567,7 +667,10 @@ class DynamixelReader:
             success = self.client.handle_packet_result(comm_result, context="read")
             retries -= 1
 
+        self.client.last_read_ok = success
         if not success:
+            self.client.stats.read_failures += 1
+            self.client.stats.stale_returns += 1
             return tuple(
                 self._field_cache.get(
                     (int(address), int(length), int(signed_size)),
@@ -581,7 +684,14 @@ class DynamixelReader:
             values = np.zeros(len(self.motor_ids), dtype=np.int64)
             for index, motor_id in enumerate(self.motor_ids):
                 if not self.operation.isAvailable(int(motor_id), int(address), int(length)):
-                    logging.error("Sync read data unavailable for motor ID %s", motor_id)
+                    self.client.stats.record_unavailable(motor_id)
+                    self.client.last_read_ok = False
+                    self.client._log_limiter.log(
+                        logging.ERROR,
+                        ("unavailable", motor_id),
+                        "Sync read data unavailable for motor ID %s",
+                        motor_id,
+                    )
                     continue
                 raw = int(self.operation.getData(int(motor_id), int(address), int(length)))
                 values[index] = unsigned_to_signed(raw, int(signed_size))

@@ -8,3 +8,10 @@ build/
 *.pyc
 .eggs/
 *.csv
+
+# Experiment data lives outside the repo (~/midas_experiments) by default, but
+# guard against a stray --out-dir. The *.csv rule above already hides logs, so
+# re-admit the small paper-ready summary tables explicitly.
+experiments/runs/
+experiments/**/*.npz
+!experiments/results/*.csv

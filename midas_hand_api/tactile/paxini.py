@@ -144,6 +144,14 @@ class PaxiniConfig:
         scale_n: Force scale factor (N per LSB). 0.1 matches Paxini GEN3 spec.
         signed_z: Parse Fz as signed int8. Default False keeps Fz unsigned,
             matching the Paxini communication protocol document.
+        fz_wrap_threshold_n: Guard against unsigned-Fz wrap-around. With
+            ``signed_z=False`` a taxel whose baseline drifts one LSB negative
+            transmits 0xFF, which decodes to +25.5 N -- a full-scale spike from
+            a near-zero contact. When this is set, any Fz above the threshold is
+            reinterpreted as its negative branch (``value - 25.6 N``). Set it
+            comfortably above the largest force you expect but below full scale
+            (e.g. 20.0 for a soft-object grasp). ``None`` (default) disables the
+            guard, which is what you want when genuine forces approach 25 N.
         discard_startup_frames: AA56 frames to throw away after enabling the
             stream before treating data as valid.
         median_window: Rolling median window over consecutive frames for noise
@@ -162,6 +170,7 @@ class PaxiniConfig:
     publish_rate_hz: float = _DEFAULT_PUBLISH_HZ
     scale_n: float = _FORCE_SCALE_N
     signed_z: bool = False
+    fz_wrap_threshold_n: Optional[float] = None
     discard_startup_frames: int = _DEFAULT_DISCARD_STARTUP_FRAMES
     median_window: int = _DEFAULT_MEDIAN_WINDOW
     response_timeout_s: float = _DEFAULT_RESPONSE_TIMEOUT_S
@@ -346,6 +355,7 @@ def _parse_force_vectors(
     *,
     scale_n: float,
     signed_z: bool,
+    fz_wrap_threshold_n: Optional[float] = None,
 ) -> np.ndarray:
     expected = n_points * 3
     if len(data) < expected:
@@ -363,6 +373,15 @@ def _parse_force_vectors(
     else:
         vectors[:, 2] = raw[:, 2]
     vectors *= scale_n
+    if not signed_z and fz_wrap_threshold_n is not None:
+        # 0xFF decodes to +25.5 N when it really means -0.1 N. Fold the top of
+        # the unsigned range back onto its negative branch.
+        full_scale = 256.0 * scale_n
+        vectors[:, 2] = np.where(
+            vectors[:, 2] > fz_wrap_threshold_n,
+            vectors[:, 2] - full_scale,
+            vectors[:, 2],
+        )
     return vectors
 
 
@@ -372,6 +391,7 @@ def _parse_digits(
     *,
     scale_n: float,
     signed_z: bool,
+    fz_wrap_threshold_n: Optional[float] = None,
 ) -> dict[str, np.ndarray]:
     """Parse one auto-push payload into per-finger force matrices.
 
@@ -394,7 +414,11 @@ def _parse_digits(
             )
         force_data = payload[offset + resultant_len : offset + block_len]
         result[finger.name] = _parse_force_vectors(
-            force_data, finger.force_points, scale_n=scale_n, signed_z=signed_z
+            force_data,
+            finger.force_points,
+            scale_n=scale_n,
+            signed_z=signed_z,
+            fz_wrap_threshold_n=fz_wrap_threshold_n,
         )
         offset += block_len
     return result
@@ -451,6 +475,8 @@ class PaxiniHandSensor:
         self._raw_latest: Optional[dict[str, np.ndarray]] = None
         self._raw_seq = 0
         self._pub_seq = 0
+        self._raw_mono: float = 0.0
+        self._reconnects = 0
         self._latest: Optional[dict[str, np.ndarray]] = None
         self._connected = False
         self._error: Optional[str] = None
@@ -458,6 +484,70 @@ class PaxiniHandSensor:
     @property
     def is_connected(self) -> bool:
         return self._connected
+
+    @property
+    def last_error(self) -> Optional[str]:
+        """Reason the reader stopped, or ``None`` while healthy.
+
+        The reader thread terminates permanently on any serial error, so a
+        long-running caller should poll this (or :attr:`is_streaming`) and call
+        :meth:`reconnect`.
+        """
+        with self._lock:
+            return self._error
+
+    @property
+    def frame_seq(self) -> int:
+        """Frames decoded since connect. Static value means a stalled stream."""
+        with self._lock:
+            return self._raw_seq
+
+    @property
+    def last_frame_monotonic(self) -> float:
+        """``time.monotonic()`` when the newest frame was decoded (0.0 if none)."""
+        with self._lock:
+            return self._raw_mono
+
+    @property
+    def reconnect_count(self) -> int:
+        """Successful :meth:`reconnect` calls since construction."""
+        return self._reconnects
+
+    def is_streaming(self, max_age_s: float = 1.0) -> bool:
+        """True when connected *and* a frame arrived within ``max_age_s``.
+
+        ``is_connected`` alone is not enough: the publisher keeps re-serving the
+        last frame after the reader dies, so a stalled stream still looks live.
+        """
+        with self._lock:
+            if not self._connected or self._raw_mono == 0.0:
+                return False
+            age = time.monotonic() - self._raw_mono
+        return age <= max_age_s
+
+    def reconnect(self, settle_s: float = 0.5) -> None:
+        """Tear down and re-establish the stream after a serial fault.
+
+        The reader thread stops permanently on any serial error, so recovering
+        an unattended run requires a full disconnect/connect cycle. Raises
+        whatever :meth:`connect` raises if the port is still unavailable.
+        """
+        try:
+            self.disconnect()
+        except Exception:  # best-effort teardown before retrying
+            logger.exception("Error while disconnecting before reconnect")
+        with self._lock:
+            self._error = None
+            self._latest = None
+            self._raw_latest = None
+            self._raw_seq = 0
+            self._pub_seq = 0
+            self._raw_mono = 0.0
+        if settle_s > 0:
+            time.sleep(settle_s)
+        self.connect()
+        self._reconnects += 1
+        logger.info("Paxini stream reconnected (attempt #%d)", self._reconnects)
 
     def connect(self) -> None:
         """Open the serial port, configure the board, validate all fingers, and start streaming.
@@ -737,6 +827,7 @@ class PaxiniHandSensor:
                     self._fingers,
                     scale_n=self.config.scale_n,
                     signed_z=self.config.signed_z,
+                    fz_wrap_threshold_n=self.config.fz_wrap_threshold_n,
                 )
                 median_buf.append(sample)
                 if self.config.median_window > 1 and len(median_buf) >= self.config.median_window:
@@ -744,6 +835,7 @@ class PaxiniHandSensor:
                 with self._lock:
                     self._raw_latest = sample
                     self._raw_seq += 1
+                    self._raw_mono = time.monotonic()
         except (OSError, serial.SerialException) as exc:
             if not self._stop.is_set():
                 message = f"Paxini serial connection lost: {exc}"

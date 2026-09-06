@@ -1,0 +1,481 @@
+"""Long-duration grasp cycling for the reliability section (paper section IV-C).
+
+Cycles the hand open/closed on a fixtured semi-compliant object, logging
+temperature, tracking error, current, tactile grasp force and bus integrity.
+
+Two things it deliberately does differently from the arXiv v1 run:
+
+* Samples are taken only at **settled** poses, gated on velocity. Sampling
+  mid-trajectory measures the commanded velocity profile, not the mechanism,
+  and is what produced v1's scatter clouds.
+* The **open** (free) and **closed** (contact-loaded) poses are logged as
+  separate metrics rather than pooled. Free-pose error reflects friction and
+  the controller alone and is the clean degradation indicator; closed-pose
+  error is dominated by current-limit saturation against the object, so it moves
+  if the *object* softens.
+
+Usage::
+
+    # validate the whole 12 h state machine in seconds, no hardware
+    python -m experiments.endurance_run --dry-run --duration-h 12
+
+    # the real thing
+    python -m experiments.endurance_run --duration-h 12 --operator amz \
+        --object "silicone 45A sleeve over 36 mm alu core"
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+
+from experiments.common import poses
+from experiments.common.clock import RealClock, SimClock
+from experiments.common.hardware import Rig, bring_up, build_rig, move_and_settle
+from experiments.common.metrics import tactile_channels, tracking_error
+from experiments.common.runctx import RunContext, config_snapshot
+from experiments.common.safety import Action, SafetyLimits, SafetyMonitor, SafetySample
+from experiments.common.telemetry import (
+    CsvTableWriter,
+    RotatingCsvWriter,
+    read_csv_rows,
+    wide_columns,
+    wide_row,
+)
+
+FINGERS = ("thumb", "index", "middle", "ring")
+
+
+def cycle_columns(n_motors: int) -> List[str]:
+    cols = [
+        "cycle",
+        "t_wall",
+        "t_elapsed_s",
+        "period_s",
+        "closed_settled",
+        "open_settled",
+        "temp_max_c",
+        "volt_min_v",
+        "closed_err_max_rad",
+        "closed_err_rms_rad",
+        "open_err_max_rad",
+        "open_err_rms_rad",
+        "cur_peak_ma",
+        "cur_hold_mean_ma",
+        "tactile_ok",
+        "tactile_seq_delta",
+        "comm_reads",
+        "comm_failures",
+        "comm_stale",
+        "comm_fail_rate",
+        "hw_err_max",
+        "thermal_paused",
+        "action",
+        "reasons",
+    ]
+    cols += wide_columns("temp_c", n_motors)
+    cols += wide_columns("closed_pos_rad", n_motors)
+    cols += wide_columns("open_pos_rad", n_motors)
+    cols += wide_columns("cur_hold_ma", n_motors)
+    for finger in FINGERS:
+        cols += [
+            f"fz_sum_n_{finger}",
+            f"fz_open_baseline_n_{finger}",
+            f"n_active_{finger}",
+            f"centroid_mm_{finger}",
+            f"n_wrapped_{finger}",
+        ]
+    return cols
+
+
+def stream_columns(n_motors: int) -> List[str]:
+    cols = ["cycle", "phase", "t_elapsed_s", "read_ok"]
+    cols += wide_columns("pos_rad", n_motors)
+    cols += wide_columns("vel_rad_s", n_motors)
+    cols += wide_columns("cur_ma", n_motors)
+    return cols
+
+
+def sample_settled(rig: Rig, n: int, interval_s: float):
+    """Collect ``n`` telemetry samples from an already-settled pose."""
+
+    rows = []
+    for _ in range(n):
+        pos, vel, cur = rig.hand.read_pos_vel_cur()
+        rows.append((pos.copy(), vel.copy(), cur.copy(), rig.hand.last_read_ok))
+        rig.clock.sleep(interval_s)
+    return rows
+
+
+def read_tactile(rig: Rig) -> Optional[Dict[str, np.ndarray]]:
+    """Read Fz, returning None rather than taking the run down with it."""
+
+    if rig.tactile is None:
+        return None
+    try:
+        return rig.tactile.read_tactile_fz()
+    except Exception:
+        return None
+
+
+def supervise_tactile(rig: Rig, ctx: RunContext) -> None:
+    """Reconnect a dead tactile stream. Never aborts the run for this.
+
+    The mechanical result is the primary claim; tactile is one instrumented
+    channel, and the reader thread stops permanently on any serial error.
+    """
+
+    sensor = rig.tactile
+    if sensor is None:
+        return
+    try:
+        if sensor.is_streaming(max_age_s=10.0):
+            return
+    except Exception:
+        pass
+    try:
+        sensor.reconnect()
+        ctx.event("TACTILE_RECONNECT", count=getattr(sensor, "reconnect_count", -1))
+    except Exception as exc:
+        ctx.event("TACTILE_RECONNECT_FAILED", error=str(exc))
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--duration-h", type=float, default=12.0)
+    parser.add_argument("--max-cycles", type=int, default=None)
+    parser.add_argument("--cycle-period-s", type=float, default=1.40,
+                        help="1.40 s = 42.9 cycles/min, matching the arXiv v1 run.")
+    parser.add_argument("--grasp-depth", type=float, default=1.0,
+                        help="Scales the closed pose; tune until contact motors saturate.")
+    parser.add_argument("--settle-samples", type=int, default=5)
+    parser.add_argument("--settle-tolerance-rad", type=float, default=0.05,
+                        help="Position gate for the free (open) pose only.")
+    parser.add_argument("--settle-velocity-rad-s", type=float, default=0.05,
+                        help="Velocity gate for both poses (~2 velocity counts).")
+    parser.add_argument("--settle-interval-s", type=float, default=0.02)
+    parser.add_argument("--stream-every", type=int, default=100,
+                        help="Write full telemetry for one cycle in every N.")
+    parser.add_argument("--baseline-cycles", type=int, default=300,
+                        help="Cycles averaged to define 100%% grasp force.")
+    parser.add_argument("--hand-port", default=None)
+    parser.add_argument("--tactile-port", default=None)
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--no-tactile", action="store_true")
+    parser.add_argument("--fz-wrap-threshold-n", type=float, default=20.0,
+                        help="Fold unsigned-Fz wrap-around back to negative. "
+                             "Set below the smallest force you would call real.")
+    parser.add_argument("--out-dir", default=None)
+    parser.add_argument("--resume", default=None, help="Existing run directory to continue.")
+    parser.add_argument("--tag", default="")
+    parser.add_argument("--operator", default="")
+    parser.add_argument("--object", default="", help="Object description, recorded in the manifest.")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--time-scale", type=float, default=float("inf"))
+    parser.add_argument("--sim-overheat-after-s", type=float, default=None)
+    parser.add_argument("--sim-read-fail-prob", type=float, default=0.0)
+    parser.add_argument("--sim-tactile-drop-after-s", type=float, default=None)
+    args = parser.parse_args(argv)
+
+    fault = None
+    if args.dry_run and (args.sim_overheat_after_s or args.sim_read_fail_prob):
+        from experiments.sim.fake_client import FaultSpec
+
+        fault = FaultSpec(
+            read_fail_prob=args.sim_read_fail_prob,
+            overheat_after_s=args.sim_overheat_after_s,
+        )
+
+    rig = build_rig(
+        dry_run=args.dry_run,
+        hand_port=args.hand_port,
+        config_path=args.config,
+        need_tactile=not args.no_tactile,
+        tactile_port=args.tactile_port,
+        fz_wrap_threshold_n=args.fz_wrap_threshold_n,
+        time_scale=args.time_scale,
+        sim_fault=fault,
+        tactile_disconnect_after_s=args.sim_tactile_drop_after_s,
+    )
+
+    root = Path(args.out_dir) if args.out_dir else None
+    ctx_kwargs = {"tag": args.tag}
+    if root is not None:
+        ctx_kwargs["root"] = root
+    if args.resume:
+        ctx = RunContext("endurance", run_dir=args.resume, **ctx_kwargs)
+    else:
+        ctx = RunContext("endurance", **ctx_kwargs)
+    ctx.install_signal_handlers()
+
+    n = rig.n_motors
+    cycles_path = ctx.run_dir / "cycles.csv"
+    # Open first: opening repairs a torn trailing row left by a crash, and the
+    # resume point must be counted from the repaired file, not the raw one.
+    cycles = CsvTableWriter(cycles_path, cycle_columns(n), fsync_every=1).open(
+        resume=bool(args.resume)
+    )
+    start_cycle = 0
+    if args.resume:
+        start_cycle = len(read_csv_rows(cycles_path)) if cycles_path.exists() else 0
+        ctx.event(
+            "RESUME", from_cycle=start_cycle, rows_repaired=cycles.rows_repaired
+        )
+        print(
+            f"Resuming at cycle {start_cycle}"
+            + (f" (repaired {cycles.rows_repaired} torn row)" if cycles.rows_repaired else "")
+        )
+    stream = RotatingCsvWriter(ctx.run_dir / "stream", "stream", stream_columns(n)).open()
+
+    health = bring_up(rig, enable_torque=True)
+    ctx.write_manifest(
+        {
+            "operator": args.operator,
+            "object": args.object,
+            "simulated": rig.simulated,
+            "settings": vars(args),
+            "config": config_snapshot(rig.hand.config),
+            "health": health,
+            "cycle_plan": {
+                "period_s": args.cycle_period_s,
+                "cycles_per_min": round(60.0 / args.cycle_period_s, 2),
+                "planned_cycles": args.max_cycles
+                or int(args.duration_h * 3600 / args.cycle_period_s),
+            },
+        }
+    )
+
+    monitor = SafetyMonitor(limits=SafetyLimits())
+    grasp = poses.grasp_pose(args.grasp_depth)
+    open_target = poses.open_pose()
+    # A saved calibration usually has +-pi software limits, so clip=True is no
+    # protection; check against the URDF mechanical range before cycling 31k times.
+    for label, pose in (("grasp", grasp), ("open", open_target)):
+        poses.assert_within_mechanical_limits(pose, label)
+
+    if rig.simulated:
+        # Model the object: fingers cannot close past it, so the grasp is
+        # force-limited and the actuators heat up, exercising the thermal guard.
+        # -inf leaves a motor unconstrained; only the PIPs meet the object.
+        contact = np.full(n, -np.inf)
+        for motors in poses.FINGER_MOTORS.values():
+            contact[motors[0]] = -0.30 + rig.hand.config.home_offsets_array[motors[0]]
+        rig.hand.dxl_client.set_contact(contact)
+
+    total_cycles = args.max_cycles or int(args.duration_h * 3600 / args.cycle_period_s)
+    t0 = rig.clock.monotonic()
+    deadline = t0 + args.duration_h * 3600.0
+    baseline_fz: Dict[str, float] = {}
+    baseline_accum: Dict[str, List[float]] = {f: [] for f in FINGERS}
+    last_seq = 0
+    status = "completed"
+    cycle = start_cycle
+
+    try:
+        while cycle < total_cycles and rig.clock.monotonic() < deadline:
+            if ctx.stop_requested:
+                status = "stopped_by_signal"
+                break
+            cycle_start = rig.clock.monotonic()
+
+            # --- close and sample the loaded pose -------------------------
+            # Velocity-only gate: the object stops the fingers short of the
+            # commanded pose, so a position tolerance can never be met here. The
+            # residual position error IS the grasp force in current-limited mode.
+            closed_ok, _ = move_and_settle(
+                rig, grasp, tolerance_rad=None,
+                velocity_threshold_rad_s=args.settle_velocity_rad_s,
+                timeout_s=args.cycle_period_s * 0.5, dwell_s=0.0,
+            )
+            if rig.tactile is not None and hasattr(rig.tactile, "set_grasping"):
+                rig.tactile.set_grasping(True)
+            closed = sample_settled(rig, args.settle_samples, args.settle_interval_s)
+            closed_pos = np.mean([r[0] for r in closed], axis=0)
+            closed_cur = np.mean([r[2] for r in closed], axis=0)
+            cur_peak = float(np.max([np.max(np.abs(r[2])) for r in closed]))
+            closed_err = tracking_error(grasp, closed_pos)
+            fz_closed = read_tactile(rig)
+
+            # --- open and sample the free pose ----------------------------
+            # The open pose is free, so both gates apply and the position
+            # tolerance is meaningful.
+            open_ok, _ = move_and_settle(
+                rig, open_target, tolerance_rad=args.settle_tolerance_rad,
+                velocity_threshold_rad_s=args.settle_velocity_rad_s,
+                timeout_s=args.cycle_period_s * 0.5, dwell_s=0.0,
+            )
+            if rig.tactile is not None and hasattr(rig.tactile, "set_grasping"):
+                rig.tactile.set_grasping(False)
+            opened = sample_settled(rig, args.settle_samples, args.settle_interval_s)
+            open_pos = np.mean([r[0] for r in opened], axis=0)
+            open_err = tracking_error(open_target, open_pos)
+            # Open-hand Fz is the per-cycle sensor-drift baseline.
+            fz_open = read_tactile(rig)
+
+            volts, temps = rig.hand.read_volt_temp()
+            hw = rig.hand.read_hardware_error_status()
+            stats = rig.hand.comm_stats()
+
+            channels = (
+                tactile_channels(fz_closed, fz_open,
+                                 wrap_threshold_n=args.fz_wrap_threshold_n)
+                if fz_closed is not None and fz_open is not None
+                else {}
+            )
+            open_channels = (
+                tactile_channels(fz_open, None,
+                                 wrap_threshold_n=args.fz_wrap_threshold_n)
+                if fz_open is not None
+                else {}
+            )
+            if cycle < start_cycle + args.baseline_cycles:
+                for finger, ch in channels.items():
+                    baseline_accum[finger].append(ch["fz_sum_n"])
+            elif not baseline_fz:
+                baseline_fz = {
+                    f: float(np.mean(v)) for f, v in baseline_accum.items() if v
+                }
+                ctx.event("GRASP_FORCE_BASELINE", **{k: round(v, 4) for k, v in baseline_fz.items()})
+
+            seq = getattr(rig.tactile, "frame_seq", 0) if rig.tactile else 0
+            sample = SafetySample(
+                t=rig.clock.monotonic(),
+                temperatures_c=temps,
+                voltages_v=volts,
+                hw_error_bits=list(hw.values()),
+                comm_fail_rate=stats.read_failure_rate,
+                max_track_err_rad=closed_err["max_rad"],
+                free_gb=ctx.free_gb(),
+            )
+            action, reasons = monitor.evaluate(sample)
+
+            row = {
+                "cycle": cycle,
+                "t_wall": round(rig.clock.wall(), 3),
+                "t_elapsed_s": round(rig.clock.monotonic() - t0, 3),
+                "period_s": round(rig.clock.monotonic() - cycle_start, 4),
+                "closed_settled": int(closed_ok),
+                "open_settled": int(open_ok),
+                "temp_max_c": float(np.max(temps)),
+                "volt_min_v": round(float(np.min(volts)), 2),
+                "closed_err_max_rad": round(closed_err["max_rad"], 6),
+                "closed_err_rms_rad": round(closed_err["rms_rad"], 6),
+                "open_err_max_rad": round(open_err["max_rad"], 6),
+                "open_err_rms_rad": round(open_err["rms_rad"], 6),
+                "cur_peak_ma": round(cur_peak, 1),
+                "cur_hold_mean_ma": round(float(np.mean(np.abs(closed_cur))), 1),
+                "tactile_ok": int(fz_closed is not None),
+                "tactile_seq_delta": seq - last_seq,
+                "comm_reads": stats.reads,
+                "comm_failures": stats.read_failures,
+                "comm_stale": stats.stale_returns,
+                "comm_fail_rate": round(stats.read_failure_rate, 6),
+                "hw_err_max": max(hw.values()) if hw else 0,
+                "thermal_paused": int(action is Action.PAUSE_COOL),
+                "action": action.value,
+                "reasons": "; ".join(reasons),
+            }
+            row.update(wide_row("temp_c", [float(t) for t in temps]))
+            row.update(wide_row("closed_pos_rad", np.round(closed_pos, 6)))
+            row.update(wide_row("open_pos_rad", np.round(open_pos, 6)))
+            row.update(wide_row("cur_hold_ma", np.round(closed_cur, 1)))
+            for finger in FINGERS:
+                ch = channels.get(finger, {})
+                och = open_channels.get(finger, {})
+                row[f"fz_sum_n_{finger}"] = round(ch.get("fz_sum_n", float("nan")), 4)
+                row[f"fz_open_baseline_n_{finger}"] = round(och.get("fz_sum_n", float("nan")), 4)
+                row[f"n_active_{finger}"] = ch.get("n_active", 0)
+                row[f"centroid_mm_{finger}"] = round(ch.get("centroid_mm", float("nan")), 3)
+                row[f"n_wrapped_{finger}"] = och.get("n_wrapped", 0)
+            cycles.write(row)
+            last_seq = seq
+
+            if cycle % args.stream_every == 0:
+                for phase, rows in (("closed", closed), ("open", opened)):
+                    for pos, vel, cur, ok in rows:
+                        srow = {
+                            "cycle": cycle,
+                            "phase": phase,
+                            "t_elapsed_s": round(rig.clock.monotonic() - t0, 3),
+                            "read_ok": int(ok),
+                        }
+                        srow.update(wide_row("pos_rad", np.round(pos, 6)))
+                        srow.update(wide_row("vel_rad_s", np.round(vel, 6)))
+                        srow.update(wide_row("cur_ma", np.round(cur, 1)))
+                        stream.write(srow)
+
+            if reasons:
+                ctx.event(action.value.upper(), cycle=cycle, reasons=reasons)
+            if action is Action.ABORT:
+                status = "aborted"
+                print(f"ABORT at cycle {cycle}: {'; '.join(reasons)}")
+                break
+            if action is Action.PAUSE_COOL:
+                print(f"Cooling at cycle {cycle}: {'; '.join(reasons)}")
+                rig.hand.set_positions(open_target)
+                while not monitor.cooldown_done(rig.hand.read_temperature()):
+                    if ctx.stop_requested:
+                        break
+                    rig.clock.sleep(30.0)
+                ctx.event("COOLDOWN_DONE", cycle=cycle)
+
+            supervise_tactile(rig, ctx)
+
+            elapsed = rig.clock.monotonic() - t0
+            ctx.heartbeat(
+                cycle=cycle,
+                cycles_planned=total_cycles,
+                elapsed_s=round(elapsed, 1),
+                elapsed_h=round(elapsed / 3600.0, 3),
+                max_temp_c=float(np.max(temps)),
+                comm_fail_rate=round(stats.read_failure_rate, 6),
+                free_gb=round(ctx.free_gb(), 1),
+                action=action.value,
+                tactile_ok=bool(fz_closed is not None),
+            )
+            if cycle % 500 == 0:
+                print(
+                    f"cycle {cycle:6d}/{total_cycles}  "
+                    f"{elapsed/3600:5.2f} h  {float(np.max(temps)):4.0f} C  "
+                    f"open_err {open_err['max_rad']*1000:5.2f} mrad"
+                )
+
+            remaining = args.cycle_period_s - (rig.clock.monotonic() - cycle_start)
+            rig.clock.sleep(max(0.0, remaining))
+            cycle += 1
+    except KeyboardInterrupt:
+        status = "interrupted"
+    finally:
+        cycles.close()
+        stream.close()
+        elapsed = rig.clock.monotonic() - t0
+        ctx.write_manifest(
+            {
+                "status": status,
+                "cycles_completed": cycle,
+                "elapsed_h": round(elapsed / 3600.0, 4),
+                "grasp_force_baseline_n": baseline_fz,
+                "comm_stats": rig.hand.comm_stats().snapshot()
+                if rig.hand.is_connected or rig.simulated
+                else {},
+                "tactile_reconnects": getattr(rig.tactile, "reconnect_count", 0)
+                if rig.tactile
+                else 0,
+            },
+            name="run_end.yaml",
+        )
+        ctx.event("END", status=status, cycles=cycle)
+        ctx.close()
+        rig.close()
+        print(f"\n{status}: {cycle} cycles in {elapsed/3600:.2f} h -> {ctx.run_dir}")
+    return 0 if status in ("completed", "stopped_by_signal") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

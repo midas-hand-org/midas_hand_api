@@ -52,6 +52,17 @@ LEN_PRESENT_POS_VEL = 8
 LEN_PRESENT_POS_VEL_CUR = 10
 LEN_PRESENT_INPUT_VOLTAGE = 2
 LEN_PRESENT_TEMPERATURE = 1
+# Present Input Voltage(144) and Present Temperature(146) are contiguous,
+# so one 3-byte sync read covers both.
+LEN_PRESENT_VOLT_TEMP = 3
+
+XM335_T323_VOLTAGE_UNIT_V = 0.1
+# Bus Watchdog(98) counts in 20 ms ticks.
+BUS_WATCHDOG_UNIT_S = 0.02
+# Return Delay Time(9) counts in 2 us ticks.
+RETURN_DELAY_UNIT_US = 2.0
+ADDR_RETURN_DELAY_TIME = 9
+LEN_RETURN_DELAY_TIME = 1
 
 OPERATING_MODE_CURRENT = 0
 OPERATING_MODE_VELOCITY = 1

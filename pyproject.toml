@@ -20,6 +20,13 @@ qt = [
     "pyqtgraph>=0.13.7",
     "PyQt6>=6.6",
 ]
+# Plotting and analysis for the experiments/ harness. Not needed to run the hand.
+analysis = [
+    "matplotlib>=3.8",
+]
+test = [
+    "pytest>=7.0",
+]
 
 [project.scripts]
 midas-hand = "midas_hand_api.__main__:main"
@@ -30,7 +37,7 @@ where = ["."]
 include = ["midas_hand_api*"]
 
 [tool.setuptools.package-data]
-midas_hand_api = ["assets/*.csv"]
+midas_hand_api = ["assets/*.csv", "assets/*.urdf", "assets/*.yaml"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

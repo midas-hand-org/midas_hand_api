@@ -309,11 +309,50 @@ class MidasHand:
         """Return calibrated motor positions, velocities, and currents."""
         return self._read_motor_pos_vel_cur()
 
+    def read_temperature(self) -> np.ndarray:
+        """Return actuator temperatures in deg C for the active motors.
+
+        Resolution is 1 deg C and the register updates slowly; poll at ~1 Hz,
+        never inside a control loop.
+        """
+        return self._client().read_temperature()
+
+    def read_voltage(self) -> np.ndarray:
+        """Return actuator bus voltages in volts for the active motors."""
+        return self._client().read_voltage()
+
+    def read_volt_temp(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Return (volts, deg C) for the active motors from a single sync read."""
+        return self._client().read_volt_temp()
+
+    def comm_stats(self):
+        """Return the bus :class:`~.actuators.comm_stats.CommStats` counters.
+
+        Sync reads fall back to cached data when a transaction fails, so a long
+        run must consult ``stale_returns`` to know which samples were not fresh.
+        """
+        return self._client().stats
+
+    @property
+    def last_read_ok(self) -> bool:
+        """False when the most recent sync read returned cached (stale) data."""
+        return self._client().last_read_ok
+
+    def set_bus_watchdog(self, period_s: Optional[float]) -> None:
+        """Arm or disarm the actuator-side Bus Watchdog(98). See the client docs."""
+        self._client().set_bus_watchdog(period_s)
+
+    def set_return_delay_time_us(self, delay_us: float = 0.0) -> None:
+        """Set Return Delay Time(9) in microseconds (EEPROM; torque must be off)."""
+        self._client().set_return_delay_time_us(delay_us)
+
     def read_joint_pos(self) -> np.ndarray:
         """Return expanded joint positions in radians for all 16 DOF.
 
         Active joints are read from hardware; passive DIP joints are estimated
-        via the four-bar lookup in :mod:`midas_hand_api.kinematics`.
+        via the four-bar lookup in :mod:`midas_hand_api.kinematics`. Motor-space
+        PIP flexion is negative, so the lookup is driven through
+        :func:`~midas_hand_api.kinematics.passive_dip_from_pip_motor`.
         """
         return self._expand_positions(self._read_motor_pos())
 
@@ -392,14 +431,14 @@ class MidasHand:
 
         Passive DIP joints are inserted at ``config.passive_joint_indices``
         and estimated from their coupled PIP motors via
-        :func:`~midas_hand_api.kinematics.pip_to_dip_position`.
+        :func:`~midas_hand_api.kinematics.passive_dip_from_pip_motor`.
         """
         result = np.empty(self.config.n_dof, dtype=np.float64)
         passive_map = dict(zip(self.config.passive_joint_indices, self.config.pip_motor_indices))
         motor_idx = 0
         for dof_idx in range(self.config.n_dof):
             if dof_idx in passive_map:
-                result[dof_idx] = kinematics.pip_to_dip_position(
+                result[dof_idx] = kinematics.passive_dip_from_pip_motor(
                     motor_pos[passive_map[dof_idx]]
                 )
             else:
@@ -415,7 +454,7 @@ class MidasHand:
         """Expand 13-motor velocities to 16-DOF joint space.
 
         Passive DIP velocities are estimated via
-        :func:`~midas_hand_api.kinematics.pip_to_dip_velocity`.
+        :func:`~midas_hand_api.kinematics.passive_dip_velocity_from_pip_motor`.
         """
         result = np.empty(self.config.n_dof, dtype=np.float64)
         passive_map = dict(zip(self.config.passive_joint_indices, self.config.pip_motor_indices))
@@ -424,9 +463,9 @@ class MidasHand:
             if dof_idx in passive_map:
                 pip_motor_idx = passive_map[dof_idx]
                 pip_rad = 0.0 if motor_pos is None else motor_pos[pip_motor_idx]
-                result[dof_idx] = kinematics.pip_to_dip_velocity(
+                result[dof_idx] = kinematics.passive_dip_velocity_from_pip_motor(
                     motor_vel[pip_motor_idx],
-                    pip_rad=pip_rad,
+                    pip_motor_rad=pip_rad,
                 )
             else:
                 result[dof_idx] = motor_vel[motor_idx]

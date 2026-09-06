@@ -1,0 +1,16 @@
+# Provenance for the vendored MIDAS Hand URDF.
+#
+# The URDF is vendored (not symlinked or path-referenced) so that an installed
+# wheel is self-contained and forward kinematics does not depend on a sibling
+# repository being checked out.
+source_repo: midas_hand_mujoco
+source_path: assets/midas_description/midas_hand_urdf.urdf
+source_git_commit: "6c7d17f4a8cb5414e81653aa2795acc9610e1730"
+vendored_on: "2026-09-05"
+sha256: "4b71a7c09ec6dffa2d7b8653f78db690192c9d7840bb38f1fd866c54b1a1649f"
+notes: >-
+  Fingertip contact points are NOT in the URDF. They come from the companion
+  MJCF (assets/midas_description/midas_whole_hand.xml) default classes
+  'fingertip_contact' (pos 0.0016 0.021 -0.0085, in <finger>_dip_link) and
+  'thumb_dip_contact' (pos -0.004 0.023 -0.017, in thumb_dip). They are
+  reproduced as constants in midas_hand_api/fk.py.

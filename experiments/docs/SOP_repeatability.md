@@ -89,6 +89,22 @@ python -m experiments.repeatability --phase baseline --digit thumb
 Index stands in for index/middle/ring, which are identical modules; the thumb is
 the distinct one. Each digit runs three blocks.
 
+**Control mode: pure position (Dynamixel mode 3), not the hand's usual mode 5.**
+This is a free-space measurement, and under current-based position control the
+600 mA goal current can leave the servo short of target by a variable amount —
+that variance would be reported as mechanical repeatability when it is really
+the current limiter. Mode 3 gives the position loop full torque, so settling is
+governed by the mechanism. The runner sets this itself and prints the mode in
+its banner; `--operating-mode 5` reverts and warns.
+
+Note the endurance and impact experiments deliberately stay in mode 5, where the
+current limit is the whole point: a force-limited grasp and a joint that yields
+under impact are the results those experiments exist to produce.
+
+Motion profile is fixed at `profile_velocity_rad_s=1.5,
+profile_acceleration_rad_s2=20.0` for the whole battery, and the settle gate is
+0.01 rad plus 0.05 rad/s plus a 0.60 s dwell.
+
 **A. Scale calibration (7 points, ~5 min).** Sweeps ±0.15 rad about the target
 and regresses dial reading against encoder angle. The slope `k` [mm/rad] is this
 session's sensitivity. **Expect R² > 0.999**; anything lower means the fixture is

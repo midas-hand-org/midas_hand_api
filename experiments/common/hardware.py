@@ -8,7 +8,7 @@ the code under test is the same either way.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
@@ -92,8 +92,18 @@ def build_rig(
     time_scale: float = float("inf"),
     sim_fault=None,
     tactile_disconnect_after_s: Optional[float] = None,
+    operating_mode: Optional[int] = None,
 ) -> Rig:
-    """Construct a real or simulated rig. The single place that branches."""
+    """Construct a real or simulated rig. The single place that branches.
+
+    ``operating_mode`` overrides ``HandConfig.operating_mode`` (which is a code
+    default, not persisted in the saved calibration). Use
+    ``ct.OPERATING_MODE_POSITION`` (3) for free-space metrology, where the
+    current cap of mode 5 would otherwise leave the servo short of target by a
+    variable amount and inflate the measured spread. Keep the default mode 5 for
+    anything that makes contact: a force-limited grasp and a joint that yields
+    under impact both depend on it.
+    """
 
     if dry_run:
         from ..sim.fake_client import SimDynamixelClient
@@ -105,6 +115,8 @@ def build_rig(
         # exercises the actual home_offsets and sign conventions rather than
         # code defaults. That is the whole point of rehearsing.
         config = load_config(hand_port, config_path)
+        if operating_mode is not None:
+            config = replace(config, operating_mode=int(operating_mode))
         hand = MidasHand(config, autoconnect=False)
         hand.dxl_client = SimDynamixelClient(
             config.motor_ids, clock=sim_clock, config=config, fault=sim_fault
@@ -119,6 +131,8 @@ def build_rig(
 
     real_clock = clock or RealClock()
     config = load_config(hand_port, config_path)
+    if operating_mode is not None:
+        config = replace(config, operating_mode=int(operating_mode))
     tactile = None
     if need_tactile:
         tactile = PaxiniHandSensor(

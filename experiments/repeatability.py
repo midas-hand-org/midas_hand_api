@@ -33,6 +33,8 @@ from typing import List, Optional
 
 import numpy as np
 
+from midas_hand_api.actuators import control_table as ct
+
 from experiments.common import poses
 from experiments.common.hardware import build_rig, bring_up, move_and_settle
 from experiments.common.metrics import repeatability_stats, variance_ratio_bound
@@ -143,6 +145,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--velocity-threshold", type=float, default=0.05)
     parser.add_argument("--dwell-s", type=float, default=0.60)
     parser.add_argument("--timeout-s", type=float, default=6.0)
+    parser.add_argument("--operating-mode", type=int,
+                        default=ct.OPERATING_MODE_POSITION,
+                        help="Dynamixel operating mode. Defaults to 3 (pure position) "
+                             "rather than the hand's usual 5 (current-based position): "
+                             "this is a free-space metrology measurement, and mode 5's "
+                             "current cap can leave the servo short of target by a "
+                             "variable amount that would land in the reported spread.")
     parser.add_argument("--operator", default="")
     parser.add_argument("--hand-port", default=None)
     parser.add_argument("--config", default=None)
@@ -155,7 +164,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--sim-seed", type=int, default=0)
     args = parser.parse_args(argv)
 
-    rig = build_rig(dry_run=args.dry_run, hand_port=args.hand_port, config_path=args.config)
+    rig = build_rig(dry_run=args.dry_run, hand_port=args.hand_port,
+                    config_path=args.config, operating_mode=args.operating_mode)
     # bring_up() enables torque, so every path out of here must disable it.
     try:
         ctx = RunContext("repeatability", tag=f"{args.phase}_{args.digit}",
@@ -165,7 +175,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         sim_rng = np.random.default_rng(args.sim_seed)
         writer = CsvTableWriter(ctx.run_dir / "trials.csv", columns(rig.n_motors)).open()
 
+        mode_names = {0: "current", 1: "velocity", 3: "position",
+                      4: "extended position", 5: "current-based position",
+                      16: "PWM"}
+        pure_position = args.operating_mode == ct.OPERATING_MODE_POSITION
         print(f"\n=== Repeatability: {args.digit}, {args.phase} ===")
+        print(
+            f"control mode: {args.operating_mode} "
+            f"({mode_names.get(args.operating_mode, 'unknown')})"
+            + ("  <- full torque, no current cap" if pure_position
+               else "  <- WARNING: a current cap adds spread that is not the mechanism")
+        )
         print("Mount the indicator on the rigid tab, not on the tactile pad: the")
         print("elastomer creeps under load and the creep reads as degradation.")
         print("Use a lever indicator with <=0.3 N measuring force -- a 1.5 N plunger")

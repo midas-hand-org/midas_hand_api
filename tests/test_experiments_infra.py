@@ -443,3 +443,36 @@ def test_contact_pose_settles_on_velocity_alone() -> None:
 
     assert not with_position_gate, "the object blocks the finger, so this cannot settle"
     assert velocity_only, "velocity-only gating must settle once the hand is still"
+
+
+# --- control mode ---------------------------------------------------------
+
+
+def test_repeatability_runs_in_pure_position_mode() -> None:
+    """Free-space metrology must not run under a current cap.
+
+    In current-based position mode the goal current can leave the servo short of
+    target by a variable amount, and that variance lands in the reported spread
+    as though it were mechanical repeatability.
+    """
+    from midas_hand_api.actuators import control_table as ct
+    from experiments.common.hardware import build_rig
+
+    rig = build_rig(dry_run=True, operating_mode=ct.OPERATING_MODE_POSITION)
+    try:
+        assert rig.hand.config.operating_mode == ct.OPERATING_MODE_POSITION
+    finally:
+        rig.close()
+
+
+def test_contact_experiments_keep_the_current_limited_mode() -> None:
+    """Endurance and impact both depend on mode 5: a force-limited grasp and a
+    joint that yields under impact are the results, not side effects."""
+    from midas_hand_api.actuators import control_table as ct
+    from experiments.common.hardware import build_rig
+
+    rig = build_rig(dry_run=True)
+    try:
+        assert rig.hand.config.operating_mode == ct.OPERATING_MODE_CURRENT_BASED_POSITION
+    finally:
+        rig.close()

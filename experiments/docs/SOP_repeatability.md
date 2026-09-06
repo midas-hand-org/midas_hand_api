@@ -4,7 +4,8 @@ Run **unchanged** at three time points: `baseline`, `post_endurance`, `post_impa
 Using one battery at three times is what makes the endurance and impact results
 comparable; changing anything between time points invalidates the comparison.
 
-Operator time: about **2 h** per time point, of which ~55 min is hands-on dial work.
+Operator time: about **1 h** per time point — essentially all of it hands-on dial
+reading, ~25 min per digit. The integrity check takes seconds.
 
 ---
 
@@ -27,17 +28,26 @@ face of the distal phalanx**. Do *not* ride the indicator on the Paxini
 elastomer: it deflects and creeps under load, and that creep would be read as
 mechanical degradation. Install the tab once, before baseline, and leave it on.
 
-**Calibration.** Home the hand **once**:
+**Calibration.** The hand must be homed **once**, before baseline, and then left
+alone. If `~/.midas_hand/config.yaml` already exists and the hand has not been
+rebuilt since, **it is already done — do not run `--home` again.** Just pin it:
 
 ```bash
-python -m midas_hand_api --home
-sha256sum ~/.midas_hand/config.yaml   # record this
+sha256sum ~/.midas_hand/config.yaml | tee ~/.midas_hand/config.baseline.sha256
+cp ~/.midas_hand/config.yaml ~/.midas_hand/config.baseline.yaml
+chmod 444 ~/.midas_hand/config.baseline.yaml
 ```
 
-Archive the file read-only. **Never re-home during the campaign** — homing
-redefines the software zero, so every commanded pose moves in absolute terms and
-the before/after comparison is confounded. It also drives 13 joints into their
-hard stops, adding wear to an experiment whose purpose is to measure wear.
+Only if there is no saved calibration, or the hand has been reassembled:
+
+```bash
+python -m midas_hand_api --home        # then pin, as above
+```
+
+**Never re-home during the campaign.** Homing redefines the software zero, so
+every commanded pose moves in absolute terms and the before/after comparison is
+confounded. It also drives 13 joints into their hard stops, adding wear to an
+experiment whose purpose is to measure wear.
 
 ---
 
@@ -137,7 +147,6 @@ with a mechanical indicator.
 | `s` (standard deviation) | **Yes**, after dividing by the in-situ `k`. |
 | `Δx̄ = x̄(target) − x̄(reference)` | **Yes**, after `/k`. Zero cancels within a session. |
 | Backlash `B` | **Yes.** A difference of two means inside one session, so the fixture zero cancels exactly. |
-| Hard-stop drift `Δᵢ` | **Yes.** Referenced to the pinned calibration. |
 
 ---
 

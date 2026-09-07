@@ -80,7 +80,33 @@ and that you can prove it afterwards.
 
 ## 3. Grasp pose
 
-Tune `--grasp-depth` on the actual object until all four criteria hold:
+Shape it on the object rather than guessing a scale factor:
+
+```bash
+python -m experiments.endurance_run --jog-grasp \
+    --grasp-pose-file ~/.midas_hand/grasp_pose.yaml \
+    --max-cycles 215 --operator <initials> --object "<what is in the fixture>"
+```
+
+`--jog-grasp` shows live per-digit hold current and tactile force while you
+adjust: `f`/`e` flex/extend, `t`/`i`/`m`/`r` select one digit, `a` all, `+`/`-`
+step size, `o` open to reposition the object, Enter to accept. A `*` beside the
+current means that digit is at the goal-current limit, which is what you are
+aiming for. The accepted pose is saved to `--grasp-pose-file` and recorded in
+the run manifest.
+
+**Reuse the same pose file for the real run and for any resumed run**, so the
+grasp is identical throughout the campaign:
+
+```bash
+python -m experiments.endurance_run --duration-h 12 \
+    --grasp-pose-file ~/.midas_hand/grasp_pose.yaml ...
+```
+
+`--grasp-depth` remains as a fallback: it scales a hard-coded pose, which cannot
+know the size or shape of what is in the fixture.
+
+Whichever route, the pose must satisfy all four:
 
 1. **All four pads in contact, near pad centre.** Edge contact makes ΣFz
    hypersensitive to sub-millimetre pose drift — you would be measuring geometry

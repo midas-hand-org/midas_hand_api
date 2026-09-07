@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
+import yaml
 
 from experiments.common import poses
 from experiments.common.clock import RealClock, SimClock
@@ -48,6 +49,112 @@ from experiments.common.telemetry import (
 )
 
 FINGERS = ("thumb", "index", "middle", "ring")
+
+
+
+DIGIT_KEYS = {"t": "thumb", "i": "index", "m": "middle", "r": "ring"}
+
+
+def _grasp_status(rig, target) -> str:
+    """One line per digit: commanded flexion, hold current, tactile force."""
+
+    hand = rig.hand
+    pos, vel, cur = hand.read_pos_vel_cur()
+    limit = float(hand.config.goal_current_limit)
+    try:
+        fz = hand.read_tactile_fz() if rig.tactile is not None else {}
+    except Exception:
+        fz = {}
+    lines = [f"    {'digit':<8}{'flex rad':>10}{'|I| mA':>9}{'Fz N':>8}{'taxels':>8}"]
+    for name in FINGERS:
+        motors = (poses.THUMB_MOTORS if name == "thumb" else poses.FINGER_MOTORS[name])
+        idxs = [hand.motor_ids.index(m) for m in motors]
+        # The flexion joint: thumb MCP, or the finger's MCP-flex.
+        flex_i = idxs[1]
+        peak = float(np.max(np.abs(cur[idxs])))
+        sat = "*" if peak >= 0.95 * limit else " "
+        v = np.asarray(fz.get(name, []), dtype=float)
+        contact = v[v > 0.2]
+        lines.append(
+            f"    {name:<8}{target[flex_i]:>10.3f}{peak:>8.0f}{sat}"
+            f"{contact.sum() if v.size else float('nan'):>8.2f}{contact.size if v.size else 0:>8}"
+        )
+    lines.append("    * = at the goal-current limit, which is what you want on contact")
+    return "\n".join(lines)
+
+
+def jog_grasp(rig, ctx, args, start_pose):
+    """Interactively shape the grasp on the actual object.
+
+    --grasp-depth only scales a hard-coded pose, which cannot know the size or
+    shape of what is in the fixture. The grasp has to satisfy two things that
+    only live feedback can confirm: every pad in contact, and the contact motors
+    at the goal-current limit so the grasp is force-limited rather than
+    position-limited. Both are shown here while you adjust.
+    """
+
+    target = np.asarray(start_pose, dtype=float).copy()
+    step = args.jog_step_rad
+    sel = "all"
+    print("\n  Shape the grasp on the object.")
+    print("    f / e   flex / extend the selection by the current step")
+    print("    t i m r select thumb / index / middle / ring;  a = all")
+    print("    + / -   double / halve the step")
+    print("    o       open the hand (release, to reposition the object)")
+    print("    Enter   accept this grasp\n")
+    while True:
+        if ctx.stop_requested:
+            raise KeyboardInterrupt("stop requested during grasp jog")
+        move_and_settle(rig, target, tolerance_rad=None,
+                        velocity_threshold_rad_s=args.settle_velocity_rad_s,
+                        timeout_s=2.0, dwell_s=0.2,
+                        should_stop=lambda: ctx.stop_requested)
+        print(_grasp_status(rig, target))
+        try:
+            reply = input(f"    [{sel}] step {step:.3f} > ").strip().lower()
+        except EOFError:
+            raise KeyboardInterrupt("stdin closed during grasp jog")
+
+        if reply == "":
+            poses.assert_within_mechanical_limits(target, "jogged grasp")
+            print("\n  grasp accepted")
+            return target
+        if reply in DIGIT_KEYS:
+            sel = DIGIT_KEYS[reply]
+            continue
+        if reply == "a":
+            sel = "all"
+            continue
+        if reply == "+":
+            step *= 2.0
+            continue
+        if reply == "-":
+            step /= 2.0
+            continue
+        if reply == "o":
+            move_and_settle(rig, poses.open_pose(), tolerance_rad=None,
+                            velocity_threshold_rad_s=args.settle_velocity_rad_s,
+                            timeout_s=3.0)
+            input("    hand open -- reposition the object, then press Enter ")
+            continue
+        if reply not in ("f", "e"):
+            print("    f, e, t, i, m, r, a, +, -, o, or Enter.")
+            continue
+
+        sign = -1.0 if reply == "f" else 1.0
+        names = FINGERS if sel == "all" else (sel,)
+        trial = target.copy()
+        for name in names:
+            motors = (poses.THUMB_MOTORS if name == "thumb"
+                      else poses.FINGER_MOTORS[name])
+            idxs = [rig.hand.motor_ids.index(m) for m in motors]
+            # Move the two flexion joints; leave abduction and thumb posture be.
+            for i in idxs[:2] if name == "thumb" else idxs[:2]:
+                trial[i] += sign * step
+        if poses.check_within_mechanical_limits(trial, "jog"):
+            print("    refused: that would exceed a mechanical limit")
+            continue
+        target = trial
 
 
 def cycle_columns(n_motors: int) -> List[str]:
@@ -152,6 +259,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-cycles", type=int, default=None)
     parser.add_argument("--cycle-period-s", type=float, default=1.40,
                         help="1.40 s = 42.9 cycles/min, matching the arXiv v1 run.")
+    parser.add_argument("--jog-grasp", action="store_true",
+                        help="Shape the grasp on the actual object before starting, with "
+                             "live per-digit current and tactile force. --grasp-depth "
+                             "only scales a coded pose and cannot know what is in the "
+                             "fixture.")
+    parser.add_argument("--jog-step-rad", type=float, default=0.05)
+    parser.add_argument("--grasp-pose-file", default=None,
+                        help="Load a grasp pose from YAML instead of jogging, or save a "
+                             "jogged one here. Reuse the same file at every time point "
+                             "so the pose is identical across the campaign.")
     parser.add_argument("--position-d-gain", type=int, default=200,
                         help="Position D gain, below the hand default of 500. At 500 a "
                              "free joint self-oscillates -- measured 90 mrad p-p at the "
@@ -268,6 +385,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     health["gains"] = {"p": int(p_gain), "d": int(args.position_d_gain)}
     print(f"gains: P={int(p_gain)} D={int(args.position_d_gain)} "
           f"(hand default D is {rig.hand.config.position_d_gain}, which oscillates)")
+    open_target = poses.open_pose()
+    grasp_source = f"grasp_pose(depth={args.grasp_depth})"
+    grasp = poses.grasp_pose(args.grasp_depth)
+
+    pose_file = Path(args.grasp_pose_file).expanduser() if args.grasp_pose_file else None
+    if pose_file is not None and pose_file.exists() and not args.jog_grasp:
+        loaded = yaml.safe_load(pose_file.read_text())
+        grasp = np.asarray(loaded["grasp_pose_rad"], dtype=float)
+        grasp_source = f"loaded from {pose_file}"
+    elif args.jog_grasp and not args.dry_run:
+        grasp = jog_grasp(rig, ctx, args, grasp)
+        grasp_source = "jogged on the object"
+        if pose_file is not None:
+            pose_file.parent.mkdir(parents=True, exist_ok=True)
+            pose_file.write_text(yaml.safe_dump({
+                "grasp_pose_rad": [float(v) for v in grasp],
+                "digits": list(FINGERS),
+                "note": "jogged on the object; reuse at every time point",
+            }, sort_keys=False))
+            print(f"  grasp pose saved to {pose_file}")
+    print(f"grasp pose: {grasp_source}")
+
     ctx.write_manifest(
         {
             "operator": args.operator,
@@ -276,6 +415,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "settings": vars(args),
             "config": config_snapshot(rig.hand.config),
             "health": health,
+            "grasp_source": grasp_source,
+            "grasp_pose_rad": [float(v) for v in grasp],
             "cycle_plan": {
                 "period_s": args.cycle_period_s,
                 "cycles_per_min": round(60.0 / args.cycle_period_s, 2),
@@ -286,8 +427,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     monitor = SafetyMonitor(limits=SafetyLimits())
-    grasp = poses.grasp_pose(args.grasp_depth)
-    open_target = poses.open_pose()
     # A saved calibration usually has +-pi software limits, so clip=True is no
     # protection; check against the URDF mechanical range before cycling 31k times.
     for label, pose in (("grasp", grasp), ("open", open_target)):

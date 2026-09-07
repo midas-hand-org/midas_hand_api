@@ -103,7 +103,7 @@ across the campaign. `--grasp-depth` remains as a fallback that scales a coded
 pose, which cannot know what is in the fixture.
 
 The jogged pose is where the fingers **touch**. Each cycle then presses
-`--grasp-preload-rad` further in (default −0.10 rad per digit): stopping at first
+`--grasp-preload-rad` further in (default −0.20 rad per digit): stopping at first
 touch leaves the grasp position-limited, where force swings wildly with
 sub-millimetre object drift, whereas pressing in drives the contact motors to the
 current limit and makes the force stable.

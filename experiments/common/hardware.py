@@ -153,6 +153,8 @@ def move_and_settle(
     dwell_s: float = 0.0,
     motor_indices: Optional[Sequence[int]] = None,
     should_stop=None,
+    require_motion: bool = True,
+    motion_grace_s: float = 0.5,
 ) -> Tuple[bool, float]:
     """Command a pose and wait for it to settle, on the injected clock.
 
@@ -173,6 +175,14 @@ def move_and_settle(
     be simultaneously under a tight threshold is a gate that rarely closes, and
     the move silently runs to its timeout instead.
 
+    ``require_motion`` guards the case that makes a velocity-only gate
+    dangerous: at the instant a move is commanded the joint has not begun
+    accelerating, so it is *already* below the velocity threshold and the gate
+    closes immediately. The move then reports success without the hand having
+    gone anywhere. With this set, stillness only counts once motion has actually
+    been observed, or once ``motion_grace_s`` has passed without any (which is
+    the legitimate no-op case where the hand is already at the target).
+
     Returns:
         ``(settled, seconds_taken)``.
     """
@@ -183,6 +193,7 @@ def move_and_settle(
     start = clock.monotonic()
     deadline = start + timeout_s
     settled_at: Optional[float] = None
+    seen_motion = not require_motion
 
     while clock.monotonic() < deadline:
         if should_stop is not None and should_stop():
@@ -196,7 +207,13 @@ def move_and_settle(
             pos_err = np.abs(target - pos)
             speed = np.abs(vel)
         position_ok = True if tolerance_rad is None else bool(np.all(pos_err <= tolerance_rad))
-        ok = position_ok and bool(np.all(speed <= velocity_threshold_rad_s))
+        moving = bool(np.any(speed > velocity_threshold_rad_s))
+        if moving:
+            seen_motion = True
+        elif not seen_motion and (clock.monotonic() - start) >= motion_grace_s:
+            # Never moved: the hand was already there.
+            seen_motion = True
+        ok = position_ok and not moving and seen_motion
         if ok:
             if settled_at is None:
                 settled_at = clock.monotonic()

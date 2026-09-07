@@ -238,15 +238,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--duration-h", type=float, default=12.0)
     parser.add_argument("--max-cycles", type=int, default=None)
-    parser.add_argument("--cycle-period-s", type=float, default=1.40,
-                        help="1.40 s = 42.9 cycles/min, matching the arXiv v1 run.")
+    parser.add_argument("--cycle-period-s", type=float, default=0.0,
+                        help="Floor on the cycle period. 0 runs as fast as travel plus hold "
+                             "allows; the achieved rate is recorded.")
     parser.add_argument("--teach-grasp", "--jog-grasp", dest="jog_grasp",
                         action="store_true",
                         help="Release torque so you can pose the hand on the object by "
                              "hand, then press Enter to capture that pose as the grasp. "
                              "--grasp-depth only scales a coded pose and cannot know "
                              "what is in the fixture.")
-    parser.add_argument("--grasp-preload-rad", type=float, default=-0.10,
+    parser.add_argument("--grasp-preload-rad", type=float, default=-0.20,
                         help="Extra flexion applied to every digit beyond the jogged "
                              "pose, so each cycle presses INTO the object rather than "
                              "stopping where it first touched. Signed; negative is "
@@ -259,10 +260,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--escape-cycles", type=int, default=0,
                         help="0 disables the object-escape abort.")
     parser.add_argument("--hold-s", type=float, default=0.40,
-                        help="Cap on how long the hand presses per cycle, measured from "
-                             "the close command to the open command. Sustained "
-                             "saturation is the thermal problem, so keep this short. "
-                             "The achieved value is logged per cycle as hold_s.")
+                        help="How long the hand presses once it has ARRIVED at the "
+                             "grasp, before opening again. Travel time is not counted: "
+                             "that is --close-timeout-s. Logged per cycle as hold_s.")
+    parser.add_argument("--close-timeout-s", type=float, default=1.2,
+                        help="Time allowed to travel from open to the grasp. A taught "
+                             "pose is over a radian of travel, so this must be generous "
+                             "or the fingers never arrive.")
+    parser.add_argument("--open-timeout-s", type=float, default=1.2,
+                        help="Time allowed to travel back to the open pose.")
     parser.add_argument("--current-limit-ma", type=int, default=None,
                         help="Goal current in mA, which sets how compliant the grasp is "
                              "in operating mode 5. Lower yields sooner. Defaults to the "
@@ -450,9 +456,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             "grasp_pose_rad": [float(v) for v in grasp],
             "cycle_plan": {
                 "period_s": args.cycle_period_s,
-                "cycles_per_min": round(60.0 / args.cycle_period_s, 2),
-                "planned_cycles": args.max_cycles
-                or int(args.duration_h * 3600 / args.cycle_period_s),
+                "cycles_per_min": (round(60.0 / args.cycle_period_s, 2)
+                                   if args.cycle_period_s > 0 else "unpaced"),
+                "planned_cycles": args.max_cycles or (
+                    int(args.duration_h * 3600 / args.cycle_period_s)
+                    if args.cycle_period_s > 0 else None),
             },
         }
     )
@@ -472,7 +480,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             contact[motors[0]] = -0.30 + rig.hand.config.home_offsets_array[motors[0]]
         rig.hand.dxl_client.set_contact(contact)
 
-    total_cycles = args.max_cycles or int(args.duration_h * 3600 / args.cycle_period_s)
+    # With no period floor the cycle rate is whatever travel plus hold allows,
+    # so a duration-bounded run cannot know its cycle count up front.
+    total_cycles = args.max_cycles or (
+        int(args.duration_h * 3600 / args.cycle_period_s)
+        if args.cycle_period_s > 0 else 10**9)
     t0 = rig.clock.monotonic()
     deadline = t0 + args.duration_h * 3600.0
     baseline_fz: Dict[str, float] = {}
@@ -493,15 +505,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Velocity-only gate: the object stops the fingers short of the
             # commanded pose, so a position tolerance can never be met here. The
             # residual position error IS the grasp force in current-limited mode.
-            # The press starts here and must end within --hold-s: sustained
-            # saturation against the object is the thermal limit on this run.
-            press_start = rig.clock.monotonic()
-            sampling_s = args.settle_samples * args.settle_interval_s
+            # Travel to the grasp. This gets its own budget: closing onto a
+            # taught pose is over a radian of travel, and starving it means the
+            # fingers are told to open again before they ever arrive.
             closed_ok, _ = move_and_settle(
                 rig, grasp, tolerance_rad=None,
                 velocity_threshold_rad_s=args.settle_velocity_rad_s,
-                timeout_s=max(0.05, args.hold_s - sampling_s), dwell_s=0.0,
+                timeout_s=args.close_timeout_s, dwell_s=0.0,
+                should_stop=lambda: ctx.stop_requested,
             )
+            # --hold-s bounds only the time spent PRESSING, from arrival to the
+            # open command. Sustained saturation is the thermal limit here.
+            press_start = rig.clock.monotonic()
             if rig.tactile is not None and hasattr(rig.tactile, "set_grasping"):
                 rig.tactile.set_grasping(True)
             closed = sample_settled(rig, args.settle_samples, args.settle_interval_s)
@@ -511,15 +526,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             closed_err = tracking_error(grasp, closed_pos)
             fz_closed = read_tactile(rig)
 
-            # --- open and sample the free pose ----------------------------
+            # Hold out the rest of the press window, then release.
+            remaining_hold = args.hold_s - (rig.clock.monotonic() - press_start)
+            if remaining_hold > 0:
+                rig.clock.sleep(remaining_hold)
             hold_s = rig.clock.monotonic() - press_start
+
+            # --- open and sample the free pose ----------------------------
 
             # The open pose is free, so both gates apply and the position
             # tolerance is meaningful.
             open_ok, _ = move_and_settle(
                 rig, open_target, tolerance_rad=args.settle_tolerance_rad,
                 velocity_threshold_rad_s=args.settle_velocity_rad_s,
-                timeout_s=args.cycle_period_s * 0.5, dwell_s=0.0,
+                timeout_s=args.open_timeout_s, dwell_s=0.0,
+                should_stop=lambda: ctx.stop_requested,
             )
             if rig.tactile is not None and hasattr(rig.tactile, "set_grasping"):
                 rig.tactile.set_grasping(False)

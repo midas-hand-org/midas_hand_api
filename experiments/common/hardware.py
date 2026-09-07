@@ -151,6 +151,7 @@ def move_and_settle(
     timeout_s: float = 6.0,
     poll_interval_s: float = 0.02,
     dwell_s: float = 0.0,
+    motor_indices: Optional[Sequence[int]] = None,
 ) -> Tuple[bool, float]:
     """Command a pose and wait for it to settle, on the injected clock.
 
@@ -165,6 +166,12 @@ def move_and_settle(
     current-limited grasp is *supposed* to sit with a large position error --
     that error is the grasp force.
 
+    ``motor_indices`` restricts both gates to those motors. Use it: a settled
+    joint still reports one or two encoder counts of apparent velocity from
+    quantisation (~0.024-0.048 rad/s here), so requiring all thirteen motors to
+    be simultaneously under a tight threshold is a gate that rarely closes, and
+    the move silently runs to its timeout instead.
+
     Returns:
         ``(settled, seconds_taken)``.
     """
@@ -178,11 +185,15 @@ def move_and_settle(
 
     while clock.monotonic() < deadline:
         pos, vel, _cur = hand.read_pos_vel_cur()
-        position_ok = (
-            True if tolerance_rad is None
-            else bool(np.all(np.abs(target - pos) <= tolerance_rad))
-        )
-        ok = position_ok and bool(np.all(np.abs(vel) <= velocity_threshold_rad_s))
+        if motor_indices is not None:
+            sel = list(motor_indices)
+            pos_err = np.abs(target[sel] - pos[sel])
+            speed = np.abs(vel[sel])
+        else:
+            pos_err = np.abs(target - pos)
+            speed = np.abs(vel)
+        position_ok = True if tolerance_rad is None else bool(np.all(pos_err <= tolerance_rad))
+        ok = position_ok and bool(np.all(speed <= velocity_threshold_rad_s))
         if ok:
             if settled_at is None:
                 settled_at = clock.monotonic()

@@ -280,6 +280,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Stillness gate, rad/s, on the moving digit only. "
                         "A stationary joint still shows 1-2 encoder counts "
                         "(0.024-0.048 rad/s), so this must clear that.")
+    parser.add_argument("--position-p-gain", type=int, default=None,
+                        help="Position P gain. Defaults to the hand config (800).")
+    parser.add_argument("--position-d-gain", type=int, default=200,
+                        help="Position D gain. Deliberately BELOW the hand default of "
+                             "500: at 500 a held joint self-oscillates -- measured 90 "
+                             "mrad peak-to-peak on the middle PIP, about 4.8 mm at the "
+                             "fingertip, with 60 mA of current chatter. At 200 it is "
+                             "flat. Keep this identical across all three time points.")
     parser.add_argument("--profile-velocity-rad-s", type=float, default=3.5)
     parser.add_argument("--profile-accel-rad-s2", type=float, default=60.0)
     parser.add_argument("--dwell-s", type=float, default=0.5,
@@ -332,6 +340,31 @@ def main(argv: Optional[List[str]] = None) -> int:
                  profile_velocity_rad_s=args.profile_velocity_rad_s,
                  profile_acceleration_rad_s2=args.profile_accel_rad_s2,
                  recalibrate_tactile=False)
+        # Gains are the experimental condition, so they are set explicitly here
+        # and read back, rather than inherited and assumed.
+        p_gain = (args.position_p_gain if args.position_p_gain is not None
+                  else rig.hand.config.position_p_gain)
+        rig.hand.set_gains(p=int(p_gain), d=int(args.position_d_gain))
+        gains_readback = {}
+        if not rig.simulated:
+            lo = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 84)
+            hi = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 85)
+            dlo = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 80)
+            dhi = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 81)
+            gains_readback = {
+                int(m): {"p": lo.get(m, 0) + 256 * hi.get(m, 0),
+                         "d": dlo.get(m, 0) + 256 * dhi.get(m, 0)}
+                for m in rig.hand.motor_ids
+            }
+            wrong = [m for m, g in gains_readback.items()
+                     if g["p"] != int(p_gain) or g["d"] != int(args.position_d_gain)]
+            if wrong:
+                raise RuntimeError(f"gain readback mismatch on motors {wrong}: {gains_readback}")
+        results["gains"] = {"p": int(p_gain), "d": int(args.position_d_gain),
+                            "readback": gains_readback}
+        print(f"  gains: P={int(p_gain)} D={int(args.position_d_gain)}"
+              f"{' (verified on all 13)' if gains_readback else ''}"
+              f"   [hand default D is {rig.hand.config.position_d_gain}, which oscillates]")
         sim_rng = np.random.default_rng(args.sim_seed)
         writer = CsvTableWriter(ctx.run_dir / "trials.csv", columns(rig.n_motors)).open()
 

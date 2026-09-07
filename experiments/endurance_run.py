@@ -52,111 +52,89 @@ FINGERS = ("thumb", "index", "middle", "ring")
 
 
 
-DIGIT_KEYS = {"t": "thumb", "i": "index", "m": "middle", "r": "ring"}
-
-
-def _grasp_status(rig, target) -> str:
-    """One line per digit: commanded flexion, hold current, tactile force."""
+def _grasp_status(rig, target=None) -> str:
+    """One line per digit: joint angle, hold current, tactile force."""
 
     hand = rig.hand
-    pos, vel, cur = hand.read_pos_vel_cur()
+    pos, _vel, cur = hand.read_pos_vel_cur()
     limit = float(hand.config.goal_current_limit)
     try:
         fz = hand.read_tactile_fz() if rig.tactile is not None else {}
     except Exception:
         fz = {}
-    lines = [f"    {'digit':<8}{'flex rad':>10}{'|I| mA':>9}{'Fz N':>8}{'taxels':>8}"]
+    lines = [f"    {'digit':<8}{'flex rad':>10}{'|I| mA':>9}{'Fz N':>9}{'taxels':>8}"]
     for name in FINGERS:
         motors = (poses.THUMB_MOTORS if name == "thumb" else poses.FINGER_MOTORS[name])
         idxs = [hand.motor_ids.index(m) for m in motors]
-        # The flexion joint: thumb MCP, or the finger's MCP-flex.
-        flex_i = idxs[1]
         peak = float(np.max(np.abs(cur[idxs])))
         sat = "*" if peak >= 0.95 * limit else " "
         v = np.asarray(fz.get(name, []), dtype=float)
         contact = v[v > 0.2]
         lines.append(
-            f"    {name:<8}{target[flex_i]:>10.3f}{peak:>8.0f}{sat}"
-            f"{contact.sum() if v.size else float('nan'):>8.2f}{contact.size if v.size else 0:>8}"
+            f"    {name:<8}{pos[idxs[1]]:>10.3f}{peak:>8.0f}{sat}"
+            f"{(contact.sum() if v.size else 0.0):>9.2f}{contact.size:>8}"
         )
-    lines.append("    * = at the goal-current limit, which is what you want on contact")
     return "\n".join(lines)
 
 
-def jog_grasp(rig, ctx, args, start_pose):
-    """Interactively shape the grasp on the actual object.
+def teach_grasp(rig, ctx, args):
+    """Torque off, operator poses the hand by hand, Enter captures it.
 
-    --grasp-depth only scales a hard-coded pose, which cannot know the size or
-    shape of what is in the fixture. The grasp has to satisfy two things that
-    only live feedback can confirm: every pad in contact, and the contact motors
-    at the goal-current limit so the grasp is force-limited rather than
-    position-limited. Both are shown here while you adjust.
+    The hand backdrives at about 0.02 N.m, so shaping a grasp on an arbitrary
+    object is far quicker and more accurate by hand than by nudging joints
+    through a keyboard. Torque is released, a live table shows contact force as
+    the operator poses it, and Enter freezes the joint positions as the taught
+    grasp.
     """
 
-    target = np.asarray(start_pose, dtype=float).copy()
-    step = args.jog_step_rad
-    sel = "all"
-    print("\n  Shape the grasp on the object, starting from the open hand.")
-    print("  Close in until each pad just touches -- do NOT press in here;")
-    print("  --grasp-preload-rad does that on every cycle.")
-    print("    f / e   flex / extend the selection by the current step")
-    print("    t i m r select thumb / index / middle / ring;  a = all")
-    print("    + / -   double / halve the step")
-    print("    o       open the hand (release, to reposition the object)")
-    print("    Enter   accept this grasp\n")
+    import select
+    import sys as _sys
+
+    hand = rig.hand
+    hand.disable_torque()
+    print("\n  TORQUE IS OFF -- the hand is limp.")
+    print("  Pose the fingers on the object by hand, until each pad just touches.")
+    print("  Do NOT press in: --grasp-preload-rad adds the squeeze on every cycle.")
+    print("  Press ENTER to capture the pose.\n")
+
     while True:
         if ctx.stop_requested:
-            raise KeyboardInterrupt("stop requested during grasp jog")
-        move_and_settle(rig, target, tolerance_rad=None,
-                        velocity_threshold_rad_s=args.settle_velocity_rad_s,
-                        timeout_s=2.0, dwell_s=0.2,
-                        should_stop=lambda: ctx.stop_requested)
-        print(_grasp_status(rig, target))
-        try:
-            reply = input(f"    [{sel}] step {step:.3f} > ").strip().lower()
-        except EOFError:
-            raise KeyboardInterrupt("stdin closed during grasp jog")
+            raise KeyboardInterrupt("stop requested while teaching")
+        print(_grasp_status(rig))
+        print("    ...posing. ENTER to capture.", flush=True)
+        ready, _, _ = select.select([_sys.stdin], [], [], 1.0)
+        if ready:
+            _sys.stdin.readline()
+            break
 
-        if reply == "":
-            poses.assert_within_mechanical_limits(target, "jogged grasp")
-            print("\n  grasp accepted")
-            return target
-        if reply in DIGIT_KEYS:
-            sel = DIGIT_KEYS[reply]
-            continue
-        if reply == "a":
-            sel = "all"
-            continue
-        if reply == "+":
-            step *= 2.0
-            continue
-        if reply == "-":
-            step /= 2.0
-            continue
-        if reply == "o":
-            move_and_settle(rig, poses.open_pose(), tolerance_rad=None,
-                            velocity_threshold_rad_s=args.settle_velocity_rad_s,
-                            timeout_s=3.0)
-            input("    hand open -- reposition the object, then press Enter ")
-            continue
-        if reply not in ("f", "e"):
-            print("    f, e, t, i, m, r, a, +, -, o, or Enter.")
-            continue
+    taught = hand.read_pos().copy()
+    # A limp joint often rests a few thousandths of a radian outside its nominal
+    # limit. Clamp rather than refuse a pose the operator physically set, but say
+    # so if anything moved by more than slack.
+    taught, clamped = poses.clamp_to_mechanical_limits(taught)
+    if clamped:
+        big = {m: d for m, d in clamped.items() if abs(d) > 0.02}
+        note = ", ".join(f"m{m} by {d:+.3f} rad" for m, d in clamped.items())
+        print(f"\n  clamped to the mechanical range: {note}")
+        if big:
+            print("  ! that is more than slack -- check the pose is reachable")
+    print("\n  captured:")
+    for name in FINGERS:
+        motors = (poses.THUMB_MOTORS if name == "thumb" else poses.FINGER_MOTORS[name])
+        vals = [taught[hand.motor_ids.index(m)] for m in motors]
+        print(f"    {name:<8}" + "  ".join(f"{v:+.3f}" for v in vals))
 
-        sign = -1.0 if reply == "f" else 1.0
-        names = FINGERS if sel == "all" else (sel,)
-        trial = target.copy()
-        for name in names:
-            motors = (poses.THUMB_MOTORS if name == "thumb"
-                      else poses.FINGER_MOTORS[name])
-            idxs = [rig.hand.motor_ids.index(m) for m in motors]
-            # Move the two flexion joints; leave abduction and thumb posture be.
-            for i in idxs[:2] if name == "thumb" else idxs[:2]:
-                trial[i] += sign * step
-        if poses.check_within_mechanical_limits(trial, "jog"):
-            print("    refused: that would exceed a mechanical limit")
-            continue
-        target = trial
+    hand.enable_torque()
+    hand.set_positions(taught)
+    rig.clock.sleep(1.0)
+    print("\n  torque back on, holding the taught pose:")
+    print(_grasp_status(rig))
+    print(f"\n  Each cycle will press {args.grasp_preload_rad:+.3f} rad deeper than this.")
+    try:
+        input("  Press ENTER to start the run, or Ctrl-C to abort. ")
+    except EOFError:
+        raise KeyboardInterrupt("stdin closed")
+    return taught
 
 
 def cycle_columns(n_motors: int) -> List[str]:
@@ -262,12 +240,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-cycles", type=int, default=None)
     parser.add_argument("--cycle-period-s", type=float, default=1.40,
                         help="1.40 s = 42.9 cycles/min, matching the arXiv v1 run.")
-    parser.add_argument("--jog-grasp", action="store_true",
-                        help="Shape the grasp on the actual object before starting, with "
-                             "live per-digit current and tactile force. --grasp-depth "
-                             "only scales a coded pose and cannot know what is in the "
-                             "fixture.")
-    parser.add_argument("--jog-step-rad", type=float, default=0.05)
+    parser.add_argument("--teach-grasp", "--jog-grasp", dest="jog_grasp",
+                        action="store_true",
+                        help="Release torque so you can pose the hand on the object by "
+                             "hand, then press Enter to capture that pose as the grasp. "
+                             "--grasp-depth only scales a coded pose and cannot know "
+                             "what is in the fixture.")
     parser.add_argument("--grasp-preload-rad", type=float, default=-0.10,
                         help="Extra flexion applied to every digit beyond the jogged "
                              "pose, so each cycle presses INTO the object rather than "
@@ -430,8 +408,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Start from the open hand, not the coded grasp: that pose is already
         # flexed and can be pressing hard against the object or the palm before
         # you have touched anything, which makes the live current meaningless.
-        grasp = jog_grasp(rig, ctx, args, poses.open_pose())
-        grasp_source = "jogged on the object"
+        grasp = teach_grasp(rig, ctx, args)
+        grasp_source = "taught by hand on the object"
         if pose_file is not None:
             pose_file.parent.mkdir(parents=True, exist_ok=True)
             pose_file.write_text(yaml.safe_dump({

@@ -80,31 +80,27 @@ and that you can prove it afterwards.
 
 ## 3. Grasp pose
 
-Shape it on the object rather than guessing a scale factor:
+Teach it by hand. The hand backdrives at ~0.02 N·m, so posing it physically is
+faster and more accurate than nudging joints through a keyboard:
 
 ```bash
-python -m experiments.endurance_run --jog-grasp \
+python -m experiments.endurance_run --teach-grasp \
     --grasp-pose-file ~/.midas_hand/grasp_pose.yaml \
     --max-cycles 215 --operator <initials> --object "<what is in the fixture>"
 ```
 
-`--jog-grasp` shows live per-digit hold current and tactile force while you
-adjust: `f`/`e` flex/extend, `t`/`i`/`m`/`r` select one digit, `a` all, `+`/`-`
-step size, `o` open to reposition the object, Enter to accept. A `*` beside the
-current means that digit is at the goal-current limit, which is what you are
-aiming for. The accepted pose is saved to `--grasp-pose-file` and recorded in
-the run manifest.
+1. Torque releases — the hand goes limp. A live table shows per-digit current,
+   tactile force and taxel count while you pose it.
+2. Place the fingers on the object until each pad **just touches**. Do not press
+   in; the preload does that.
+3. **Enter** captures the joint positions. Torque comes back on and holds them,
+   and the table is shown again so you can confirm.
+4. **Enter** again starts the run.
 
-**Reuse the same pose file for the real run and for any resumed run**, so the
-grasp is identical throughout the campaign:
-
-```bash
-python -m experiments.endurance_run --duration-h 12 \
-    --grasp-pose-file ~/.midas_hand/grasp_pose.yaml ...
-```
-
-`--grasp-depth` remains as a fallback: it scales a hard-coded pose, which cannot
-know the size or shape of what is in the fixture.
+The captured pose is saved to `--grasp-pose-file` and recorded in the manifest.
+Reuse the same file for the real run and any resume, so the grasp is identical
+across the campaign. `--grasp-depth` remains as a fallback that scales a coded
+pose, which cannot know what is in the fixture.
 
 The jogged pose is where the fingers **touch**. Each cycle then presses
 `--grasp-preload-rad` further in (default −0.10 rad per digit): stopping at first

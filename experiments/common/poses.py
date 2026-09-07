@@ -136,3 +136,36 @@ def assert_within_mechanical_limits(target_rad: Sequence[float], label: str = "p
         raise ValueError(
             "Pose exceeds the mechanical range:\n  " + "\n  ".join(violations)
         )
+
+
+def clamp_to_mechanical_limits(target_rad: Sequence[float]) -> tuple:
+    """Clamp a pose into the URDF mechanical range.
+
+    A hand-posed joint routinely rests a few thousandths of a radian outside its
+    nominal limit -- slack, gravity, and the fact that the URDF range is nominal
+    rather than a measured hard stop. Rejecting such a pose is unhelpful when an
+    operator has physically set it, so it is clamped instead.
+
+    Returns ``(clamped, adjustments)`` where ``adjustments`` maps motor index to
+    how far it moved, so a caller can report anything more than slack.
+    """
+
+    import numpy as np
+
+    from midas_hand_api import fk
+
+    model = fk.hand_model()
+    out = np.asarray(target_rad, dtype=float).copy()
+    moved = {}
+    for motor, joint_name in fk.MOTOR_TO_URDF_JOINT.items():
+        if motor >= out.size:
+            continue
+        joint = model.joints[joint_name]
+        before = float(out[motor])
+        if joint.lower is not None:
+            out[motor] = max(out[motor], joint.lower)
+        if joint.upper is not None:
+            out[motor] = min(out[motor], joint.upper)
+        if abs(out[motor] - before) > 1e-9:
+            moved[motor] = float(out[motor] - before)
+    return out, moved

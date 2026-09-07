@@ -165,6 +165,7 @@ def cycle_columns(n_motors: int) -> List[str]:
         "period_s",
         "closed_settled",
         "open_settled",
+        "hold_s",
         "temp_max_c",
         "volt_min_v",
         "closed_err_max_rad",
@@ -265,6 +266,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "only scales a coded pose and cannot know what is in the "
                              "fixture.")
     parser.add_argument("--jog-step-rad", type=float, default=0.05)
+    parser.add_argument("--grasp-preload-rad", type=float, default=-0.10,
+                        help="Extra flexion applied to every digit beyond the jogged "
+                             "pose, so each cycle presses INTO the object rather than "
+                             "stopping where it first touched. Signed; negative is "
+                             "further flexion. This is what drives the contact motors "
+                             "to the current limit and makes the grasp force-limited.")
+    parser.add_argument("--hold-s", type=float, default=0.40,
+                        help="Cap on how long the hand presses per cycle, measured from "
+                             "the close command to the open command. Sustained "
+                             "saturation is the thermal problem, so keep this short. "
+                             "The achieved value is logged per cycle as hold_s.")
+    parser.add_argument("--current-limit-ma", type=int, default=None,
+                        help="Goal current in mA, which sets how compliant the grasp is "
+                             "in operating mode 5. Lower yields sooner. Defaults to the "
+                             "hand config (600). Recorded in the manifest.")
     parser.add_argument("--grasp-pose-file", default=None,
                         help="Load a grasp pose from YAML instead of jogging, or save a "
                              "jogged one here. Reuse the same file at every time point "
@@ -382,7 +398,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         if wrong:
             raise RuntimeError(f"gain readback mismatch on motors {wrong}: {readback}")
         health["gains_readback"] = readback
+    limit_ma = (args.current_limit_ma if args.current_limit_ma is not None
+                else rig.hand.config.goal_current_limit)
+    rig.hand.set_current_limit(int(limit_ma))
+    if not rig.simulated:
+        lo = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 102)
+        hi = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 103)
+        got = {int(m): lo.get(m, 0) + 256 * hi.get(m, 0) for m in rig.hand.motor_ids}
+        bad = [m for m, v in got.items() if v != int(limit_ma)]
+        if bad:
+            raise RuntimeError(f"current-limit readback mismatch on {bad}: {got}")
     health["gains"] = {"p": int(p_gain), "d": int(args.position_d_gain)}
+    health["goal_current_ma"] = int(limit_ma)
+    print(f"compliance: operating mode {rig.hand.config.operating_mode} "
+          f"(current-based position), goal current {int(limit_ma)} mA"
+          f"{' (verified)' if not rig.simulated else ''}")
     print(f"gains: P={int(p_gain)} D={int(args.position_d_gain)} "
           f"(hand default D is {rig.hand.config.position_d_gain}, which oscillates)")
     open_target = poses.open_pose()
@@ -405,6 +435,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "note": "jogged on the object; reuse at every time point",
             }, sort_keys=False))
             print(f"  grasp pose saved to {pose_file}")
+    # Press past the jogged pose. Stopping where the fingers first touch leaves
+    # the grasp position-limited, where force swings wildly with sub-millimetre
+    # object drift; pressing in drives the contact motors to the current limit,
+    # which is what makes the force stable.
+    if args.grasp_preload_rad:
+        for name in FINGERS:
+            motors = (poses.THUMB_MOTORS if name == "thumb"
+                      else poses.FINGER_MOTORS[name])
+            for m in list(motors)[:2]:
+                grasp[rig.hand.motor_ids.index(m)] += args.grasp_preload_rad
+        grasp_source += f" + {args.grasp_preload_rad:+.3f} rad preload"
+    poses.assert_within_mechanical_limits(grasp, "grasp with preload")
     print(f"grasp pose: {grasp_source}")
 
     ctx.write_manifest(
@@ -461,10 +503,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Velocity-only gate: the object stops the fingers short of the
             # commanded pose, so a position tolerance can never be met here. The
             # residual position error IS the grasp force in current-limited mode.
+            # The press starts here and must end within --hold-s: sustained
+            # saturation against the object is the thermal limit on this run.
+            press_start = rig.clock.monotonic()
+            sampling_s = args.settle_samples * args.settle_interval_s
             closed_ok, _ = move_and_settle(
                 rig, grasp, tolerance_rad=None,
                 velocity_threshold_rad_s=args.settle_velocity_rad_s,
-                timeout_s=args.cycle_period_s * 0.5, dwell_s=0.0,
+                timeout_s=max(0.05, args.hold_s - sampling_s), dwell_s=0.0,
             )
             if rig.tactile is not None and hasattr(rig.tactile, "set_grasping"):
                 rig.tactile.set_grasping(True)
@@ -476,6 +522,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             fz_closed = read_tactile(rig)
 
             # --- open and sample the free pose ----------------------------
+            hold_s = rig.clock.monotonic() - press_start
+
             # The open pose is free, so both gates apply and the position
             # tolerance is meaningful.
             open_ok, _ = move_and_settle(
@@ -534,6 +582,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "t_elapsed_s": round(rig.clock.monotonic() - t0, 3),
                 "period_s": round(rig.clock.monotonic() - cycle_start, 4),
                 "closed_settled": int(closed_ok),
+                "hold_s": round(hold_s, 4),
                 "open_settled": int(open_ok),
                 "temp_max_c": float(np.max(temps)),
                 "volt_min_v": round(float(np.min(volts)), 2),

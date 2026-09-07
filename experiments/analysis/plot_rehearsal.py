@@ -99,6 +99,13 @@ def check(run: Run) -> tuple:
         worst = int(np.nanmax(hw))
         add("no hardware errors", worst == 0, f"max status byte 0x{worst:02x}")
 
+    hold = _col(t, "hold_s")
+    if hold is not None and n:
+        worst = float(np.nanmax(hold))
+        add("press is brief", worst <= 0.5,
+            f"max {worst:.3f} s per cycle (cap 0.5)"
+            + ("" if worst <= 0.5 else "  -> lower --hold-s"))
+
     per = _col(t, "period_s")
     if per is not None and n:
         med = float(np.nanmedian(per))

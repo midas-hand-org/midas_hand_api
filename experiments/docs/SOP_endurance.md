@@ -106,6 +106,22 @@ python -m experiments.endurance_run --duration-h 12 \
 `--grasp-depth` remains as a fallback: it scales a hard-coded pose, which cannot
 know the size or shape of what is in the fixture.
 
+The jogged pose is where the fingers **touch**. Each cycle then presses
+`--grasp-preload-rad` further in (default −0.10 rad per digit): stopping at first
+touch leaves the grasp position-limited, where force swings wildly with
+sub-millimetre object drift, whereas pressing in drives the contact motors to the
+current limit and makes the force stable.
+
+Two further knobs, both recorded in the manifest:
+
+- `--hold-s` (default 0.40) caps how long the hand presses each cycle, measured
+  from the close command to the open command. Sustained saturation is the
+  thermal limit on this run. The achieved value is logged per cycle as `hold_s`
+  and checked by the rehearsal script.
+- `--current-limit-ma` (default 600, from the hand config) sets how compliant
+  the grasp is in operating mode 5. Lower yields sooner. It is written and read
+  back from all 13 motors at start-up.
+
 Whichever route, the pose must satisfy all four:
 
 1. **All four pads in contact, near pad centre.** Edge contact makes ΣFz

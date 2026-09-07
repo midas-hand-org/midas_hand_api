@@ -4,8 +4,9 @@ Run **unchanged** at three time points: `baseline`, `post_endurance`, `post_impa
 Using one battery at three times is what makes the endurance and impact results
 comparable; changing anything between time points invalidates the comparison.
 
-Operator time: about **1 h** per time point — essentially all of it hands-on dial
-reading, ~25 min per digit. The integrity check takes seconds.
+Operator time: about **1.5–2 h** per time point — essentially all of it hands-on
+dial reading, ~25 min per digit for four digits. The integrity check takes
+seconds. Budget for it: this is the campaign's main manual cost, ~5 h in total.
 
 ---
 
@@ -89,55 +90,64 @@ particular number, and temperature resolution is only 1 °C.
 > step in open-pose tracking error in `cycles.csv` — continuously, at encoder
 > resolution, for free.
 
-## 3. Dial battery — index, then thumb
+## 3. Dial battery — all four digits
 
 ```bash
-python -m experiments.repeatability --phase baseline --digit index
-python -m experiments.repeatability --phase baseline --digit thumb
+for d in index middle ring thumb; do
+    python -m experiments.repeatability --phase baseline --digit $d
+done
 ```
 
-Index stands in for index/middle/ring, which are identical modules; the thumb is
-the distinct one. Each digit runs three blocks.
+100 unidirectional trials per digit. Two blocks only — a 3-point scale check,
+then the trials. Backlash and the indicator-force check are **not** run: they
+measure a different claim (linkage play) and a non-issue in position mode
+respectively, and the trials are better spent on the one number the paper needs.
+
+**Why all four, and why 100.** Index, middle and ring are the same module, so
+their spreads estimate one quantity and can be pooled to df = 297. That is the
+whole point of measuring them:
+
+| design | detectable σ change | 95% upper bound |
+|---|---|---|
+| 50 trials, 1 digit | +33 % | 1.27 |
+| 100 trials, 1 digit | +22 % | 1.18 |
+| **100 × 3 identical fingers, pooled** | **+12 %** | **1.10** |
+
+`campaign.py` does the pooling and prints the per-finger spreads beside it so a
+reader can see they are consistent. The **thumb is a different mechanism and is
+never pooled in** — report it on its own at n = 100.
 
 **Control mode: pure position (Dynamixel mode 3), not the hand's usual mode 5.**
-This is a free-space measurement, and under current-based position control the
-600 mA goal current can leave the servo short of target by a variable amount —
-that variance would be reported as mechanical repeatability when it is really
-the current limiter. Mode 3 gives the position loop full torque, so settling is
-governed by the mechanism. The runner sets this itself and prints the mode in
-its banner; `--operating-mode 5` reverts and warns.
+Under current-based position control the 600 mA goal current can leave the servo
+short of target by a variable amount, and that variance would be reported as
+mechanical repeatability when it is really the current limiter. Mode 3 gives the
+position loop full torque, so settling is governed by the mechanism. The runner
+sets this and prints it in the banner.
 
-Note the endurance and impact experiments deliberately stay in mode 5, where the
-current limit is the whole point: a force-limited grasp and a joint that yields
-under impact are the results those experiments exist to produce.
+Endurance and impact deliberately stay in mode 5, where the current limit is the
+whole point: a force-limited grasp and a joint that yields under impact are the
+results those experiments exist to produce.
 
 Motion profile is fixed at `profile_velocity_rad_s=1.5,
-profile_acceleration_rad_s2=20.0` for the whole battery, and the settle gate is
-0.01 rad plus 0.05 rad/s plus a 0.60 s dwell.
+profile_acceleration_rad_s2=20.0`, and the settle gate is 0.01 rad plus
+0.05 rad/s plus a 0.60 s dwell.
 
-**A. Scale calibration (7 points, ~5 min).** Sweeps ±0.15 rad about the target
-and regresses dial reading against encoder angle. The slope `k` [mm/rad] is this
-session's sensitivity. **Expect R² > 0.999**; anything lower means the fixture is
-not solid — stop and fix it. This block is what makes spreads comparable across
-re-fixturing.
+**A. Scale check (3 points, ~1 min).** Sweeps ±0.15 rad and regresses dial
+reading against encoder angle. Keep this block: its **R² is what catches a
+sticking indicator**, which would otherwise report an artificially small spread
+as excellent repeatability and sail straight into the paper. **Expect R² >
+0.999**; anything lower means the fixture or the indicator is not sound — stop
+and fix it before spending an hour on trials.
 
-**B. Unidirectional repeatability (50 trials, ~9 min).** Every trial stages
-through an overshoot pose on the **flexion** side, so backlash is not folded
-into the spread. Read the dial when prompted; enter `s` to skip a bad trial and
-`q` to stop.
+**B. Unidirectional repeatability (100 trials, ~20 min).** Every trial stages
+through an overshoot pose on the **flexion** side, so backlash is not folded into
+the spread. Read the dial when prompted; `s` skips a bad trial, `q` aborts.
 
-**C. Backlash (20 + 20 trials, ~7 min).** Alternates approach direction.
-`B = mean(from flexion) − mean(from extension)`.
-
-**D. Indicator-force check (10 repeats, 2 min — do this manually once per
-session).** With the hand settled at the target, retract and re-engage the
-indicator 10 times, recording the settled encoder position each time. If the
-mean shift exceeds **2 encoder counts (0.0031 rad)** the indicator is too stiff:
-switch to a lighter one and repeat the battery. **Report this number** — it is
-the first question a careful reviewer will ask about a 0.02 N·m hand measured
-with a mechanical indicator.
-
----
+> **Indicator choice is less critical than it looks in position mode.** A
+> constant measuring force produces a constant *offset*, and since only the
+> spread is reported, it cancels. A plunger indicator is acceptable; a lever type
+> is still preferable for access. The ≤ 0.3 N requirement applies to the
+> torque-off backdrive measurement, not to this one.
 
 ## 4. What is and is not comparable across time points
 

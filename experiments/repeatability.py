@@ -132,13 +132,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--phase", choices=PHASES, required=True)
     parser.add_argument("--digit", default="index",
                         choices=["thumb", "index", "middle", "ring"])
-    parser.add_argument("--trials", type=int, default=50,
-                        help="Unidirectional trials. n=50 resolves a change in "
-                             "sigma of about 33%%; n=100 gets that to 22%%.")
-    parser.add_argument("--backlash-trials", type=int, default=20,
-                        help="Trials per direction for the backlash block. 0 disables.")
-    parser.add_argument("--scale-points", type=int, default=7,
-                        help="Points in the in-situ scale calibration sweep. 0 disables.")
+    parser.add_argument("--trials", type=int, default=100,
+                        help="Unidirectional trials. n=100 resolves a change in sigma "
+                             "of about 22%%; pooled across the three identical fingers "
+                             "that becomes about 12%%.")
+    parser.add_argument("--backlash-trials", type=int, default=0,
+                        help="Trials per direction for the backlash block. Off by "
+                             "default: it measures linkage play, which is a different "
+                             "claim from repeatability, and the trials are better spent "
+                             "on more unidirectional ones.")
+    parser.add_argument("--scale-points", type=int, default=3,
+                        help="Points in the in-situ scale sweep. 0 disables. Keep it: "
+                             "the R2 is what catches a sticking indicator, which would "
+                             "otherwise report an artificially small spread as excellent "
+                             "repeatability.")
     parser.add_argument("--scale-span-rad", type=float, default=0.15)
     parser.add_argument("--overshoot-rad", type=float, default=0.10)
     parser.add_argument("--tolerance-rad", type=float, default=0.01)

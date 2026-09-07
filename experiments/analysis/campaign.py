@@ -507,6 +507,70 @@ def discover(paths: Sequence[Path]) -> Campaign:
 # --------------------------------------------------------------------------
 
 
+IDENTICAL_MODULES = ("index", "middle", "ring")
+
+
+def pooled_sigma(points) -> Optional[Dict[str, Any]]:
+    """Pool sample variances across digits of the same design.
+
+    Index, middle and ring are the same finger module, so their spreads estimate
+    one quantity and can be pooled: s2_p = sum((n_i-1) s_i^2) / sum(n_i-1) with
+    df = sum(n_i - 1). Three fingers at 100 trials gives df = 297, which resolves
+    a change in sigma of about 12% against 22% for any one of them alone.
+
+    Pooling is only legitimate if the per-finger spreads are actually consistent,
+    so the caller is handed ``spread_ratio`` (largest s over smallest) to show
+    alongside. The thumb is a different mechanism and must never be pooled in.
+    """
+
+    usable = [p for p in points if p.stats and p.stats.get("n", 0) >= 2]
+    if len(usable) < 2:
+        return None
+    num = sum((p.stats["n"] - 1) * p.stats["std"] ** 2 for p in usable)
+    df = sum(p.stats["n"] - 1 for p in usable)
+    if df <= 0 or num <= 0:
+        return None
+    sigmas = [p.stats["std"] for p in usable]
+    return {
+        "digits": [p.digit for p in usable],
+        "std": float(np.sqrt(num / df)),
+        "df": int(df),
+        "n_equivalent": int(df + 1),
+        "spread_ratio": float(max(sigmas) / min(sigmas)) if min(sigmas) > 0 else float("nan"),
+        "per_digit_std": {p.digit: p.stats["std"] for p in usable},
+    }
+
+
+def pooled_comparison(after, before, *, alpha: float = 0.05) -> Optional[Dict[str, Any]]:
+    """F-test and one-sided upper bound on two pooled spreads."""
+
+    if after is None or before is None:
+        return None
+    ratio = after["std"] / before["std"] if before["std"] > 0 else float("nan")
+    out = {
+        "sigma_before": before["std"], "sigma_after": after["std"],
+        "sigma_ratio": ratio, "df_before": before["df"], "df_after": after["df"],
+        "alpha": float(alpha), "confidence_pct": 100.0 * (1.0 - alpha),
+        "digits": after["digits"],
+    }
+    stats = _scipy_stats()
+    if stats is None:
+        return out
+    f_stat = (after["std"] / before["std"]) ** 2 if before["std"] > 0 else float("nan")
+    out["f_stat"] = float(f_stat)
+    cdf = float(stats.f.cdf(f_stat, after["df"], before["df"]))
+    out["p_value"] = float(2.0 * min(cdf, 1.0 - cdf))
+    # Same derivation as sigma_comparison: the upper bound on sigma_a/sigma_b
+    # uses F_{1-alpha} with the degrees of freedom REVERSED.
+    out["sigma_ratio_upper"] = float(
+        ratio * np.sqrt(stats.f.ppf(1.0 - alpha, before["df"], after["df"]))
+    )
+    out["min_detectable_ratio"] = float(
+        np.sqrt(stats.f.ppf(1.0 - alpha / 2.0, after["df"], before["df"]))
+    )
+    return out
+
+
 def sigma_comparison(
     after: RepeatPoint, before: RepeatPoint, *, alpha: float = 0.05
 ) -> Dict[str, Any]:
@@ -1151,6 +1215,53 @@ def section_repeatability(report: Report, campaign: Campaign, alpha: float) -> D
             report.add(f"    -> {sigma_verdict(cmp, alpha)}")
         report.add()
         results[digit] = per_digit
+
+    # -- pooled across the identical finger modules ------------------------
+    pooled = {}
+    for phase in PHASES:
+        pts = [campaign.point(d, phase) for d in IDENTICAL_MODULES]
+        got = pooled_sigma([q for q in pts if q is not None])
+        if got:
+            pooled[phase] = got
+    if len(pooled) >= 2:
+        report.add("[index + middle + ring, pooled]")
+        report.add("  Index, middle and ring are the same finger module, so their spreads")
+        report.add("  estimate one quantity. Pooling triples the degrees of freedom and is")
+        report.add("  what makes the equivalence bound tight enough to be worth stating.")
+        report.add()
+        report.add(f"  {'phase':<17}{'pooled s (mm)':>15}{'df':>6}{'largest/smallest s':>22}")
+        for phase in PHASES:
+            g = pooled.get(phase)
+            if g:
+                report.add(f"  {phase:<17}{g['std']:>15.5f}{g['df']:>6d}"
+                           f"{g['spread_ratio']:>22.2f}")
+        report.add()
+        for phase in ("post_endurance", "post_impact"):
+            cmp = pooled_comparison(pooled.get(phase), pooled.get("baseline"), alpha=alpha)
+            if not cmp:
+                continue
+            report.add(f"  {phase} vs baseline  (pooled)")
+            report.add(f"    sigma  {cmp['sigma_before']:.5f} -> {cmp['sigma_after']:.5f} mm"
+                       f"   ratio {cmp['sigma_ratio']:.3f}")
+            if "f_stat" in cmp:
+                report.add(f"    F({cmp['df_after']},{cmp['df_before']}) = {cmp['f_stat']:.3f}"
+                           f"   p = {cmp['p_value']:.3f}  (two-sided)")
+                report.add(f"    {cmp['confidence_pct']:.0f}% one-sided upper bound on the "
+                           f"sigma ratio: {cmp['sigma_ratio_upper']:.3f}")
+                report.add(f"    minimum detectable ratio at this df: "
+                           f"{cmp['min_detectable_ratio']:.3f}")
+            report.add()
+        results["_pooled"] = {
+            "per_phase": pooled,
+            "post_endurance_vs_baseline": pooled_comparison(
+                pooled.get("post_endurance"), pooled.get("baseline"), alpha=alpha),
+            "post_impact_vs_baseline": pooled_comparison(
+                pooled.get("post_impact"), pooled.get("baseline"), alpha=alpha),
+        }
+        if any(g["spread_ratio"] > 2.0 for g in pooled.values()):
+            report.add("  ! the per-finger spreads differ by more than 2x, so they may not")
+            report.add("    estimate a common quantity; report them separately instead.")
+            report.add()
     return results
 
 
@@ -1505,6 +1616,10 @@ def claim_sentences(
         ))
 
     for digit, comparisons in sigma.items():
+        # Keys beginning with "_" are cross-digit aggregates (the pooled block),
+        # not a digit's own comparisons; they have no per-digit points to look up.
+        if digit.startswith("_"):
+            continue
         for label, cmp in comparisons.items():
             if "unavailable" in cmp or "sigma_ratio_upper" not in cmp:
                 continue

@@ -238,7 +238,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--duration-h", type=float, default=12.0)
     parser.add_argument("--max-cycles", type=int, default=None)
-    parser.add_argument("--cycle-period-s", type=float, default=0.0,
+    parser.add_argument("--cycle-period-s", type=float, default=2.5,
                         help="Floor on the cycle period. 0 runs as fast as travel plus hold "
                              "allows; the achieved rate is recorded.")
     parser.add_argument("--teach-grasp", "--jog-grasp", dest="jog_grasp",
@@ -259,7 +259,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "object has probably escaped.")
     parser.add_argument("--escape-cycles", type=int, default=0,
                         help="0 disables the object-escape abort.")
-    parser.add_argument("--hold-s", type=float, default=0.40,
+    parser.add_argument("--hold-s", type=float, default=0.20,
                         help="How long the hand presses once it has ARRIVED at the "
                              "grasp, before opening again. Travel time is not counted: "
                              "that is --close-timeout-s. Logged per cycle as hold_s.")
@@ -294,6 +294,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "acceleration ramp ends the move early: observed cycles "
                              "where a finger stopped at -0.075 rad instead of -1.42, "
                              "brushing the object and retreating.")
+    parser.add_argument("--profile-velocity-rad-s", type=float, default=5.0,
+                        help="Actuator velocity profile. Travel dominates the cycle "
+                             "time: about 1.4 rad each way to a taught grasp.")
+    parser.add_argument("--profile-accel-rad-s2", type=float, default=60.0)
     parser.add_argument("--settle-samples", type=int, default=5)
     parser.add_argument("--settle-tolerance-rad", type=float, default=0.05,
                         help="Position gate for the free (open) pose only.")
@@ -377,7 +381,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     stream = RotatingCsvWriter(ctx.run_dir / "stream", "stream", stream_columns(n)).open()
 
-    health = bring_up(rig, enable_torque=True)
+    health = bring_up(rig, enable_torque=True,
+                      profile_velocity_rad_s=args.profile_velocity_rad_s,
+                      profile_acceleration_rad_s2=args.profile_accel_rad_s2)
     # Gains are the experimental condition: set them explicitly and read them
     # back rather than inheriting the config default and assuming.
     p_gain = (args.position_p_gain if args.position_p_gain is not None

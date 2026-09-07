@@ -252,6 +252,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "stopping where it first touched. Signed; negative is "
                              "further flexion. This is what drives the contact motors "
                              "to the current limit and makes the grasp force-limited.")
+    parser.add_argument("--escape-margin-rad", type=float, default=0.15,
+                        help="If the settled closed pose comes within this of the "
+                             "commanded grasp, nothing is blocking the fingers and the "
+                             "object has probably escaped.")
+    parser.add_argument("--escape-cycles", type=int, default=0,
+                        help="0 disables the object-escape abort.")
     parser.add_argument("--hold-s", type=float, default=0.40,
                         help="Cap on how long the hand presses per cycle, measured from "
                              "the close command to the open command. Sustained "
@@ -472,6 +478,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     baseline_fz: Dict[str, float] = {}
     baseline_accum: Dict[str, List[float]] = {f: [] for f in FINGERS}
     last_seq = 0
+    escaped_streak = 0
     status = "completed"
     cycle = start_cycle
 
@@ -554,10 +561,33 @@ def main(argv: Optional[List[str]] = None) -> int:
                 voltages_v=volts,
                 hw_error_bits=list(hw.values()),
                 comm_fail_rate=stats.read_failure_rate,
-                max_track_err_rad=closed_err["max_rad"],
+                # OPEN-pose error, not closed. At the closed pose the object
+                # stops the fingers short of the commanded position by design --
+                # that shortfall IS the grasp force in a current-limited grasp,
+                # and with a taught pose plus preload it is routinely over a
+                # radian. Only the free pose can say something actually broke.
+                max_track_err_rad=open_err["max_rad"],
+                track_err_motor=open_err["argmax"],
                 free_gb=ctx.free_gb(),
             )
             action, reasons = monitor.evaluate(sample)
+
+            # Object escape looks like the fingers closing PAST where the object
+            # stops them, not like a large tracking error. Compare the settled
+            # closed pose against the taught grasp: reaching it means nothing is
+            # in the way any more.
+            reached = float(np.max(grasp - closed_pos))
+            if args.escape_cycles and reached > -args.escape_margin_rad:
+                escaped_streak += 1
+                if escaped_streak >= args.escape_cycles:
+                    action = Action.ABORT
+                    reasons.append(
+                        f"fingers reached within {args.escape_margin_rad:.2f} rad of the "
+                        f"commanded grasp for {escaped_streak} cycles -- the object has "
+                        f"probably escaped"
+                    )
+            else:
+                escaped_streak = 0
 
             row = {
                 "cycle": cycle,

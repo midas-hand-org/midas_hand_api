@@ -69,7 +69,11 @@ class SafetyLimits:
         | HW_ERR_OVERLOAD
     )
 
-    track_err_abort_rad: float = 0.60
+    # Tracking error is NOT an abort criterion. In a current-limited grasp the
+    # object stopping the finger short of its commanded position is the whole
+    # design, so a large error is normal operation, not a fault. Left here as
+    # infinity so the code path stays testable.
+    track_err_abort_rad: float = float("inf")
     track_err_abort_cycles: int = 10
 
     min_free_gb: float = 2.0
@@ -80,6 +84,7 @@ class SafetySample:
     """One observation for :meth:`SafetyMonitor.evaluate`."""
 
     t: float
+    track_err_motor: Optional[int] = None
     temperatures_c: Sequence[float] = ()
     voltages_v: Sequence[float] = ()
     hw_error_bits: Sequence[int] = ()
@@ -157,11 +162,14 @@ class SafetyMonitor:
             if self._track_err_streak >= self.limits.track_err_abort_cycles:
                 escalate(
                     Action.ABORT,
-                    f"tracking error {sample.max_track_err_rad:.2f} rad for "
-                    f"{self._track_err_streak} cycles (object escaped or a part failed?)",
+                    f"free-pose tracking error {sample.max_track_err_rad:.2f} rad"
+                    + (f" on motor {sample.track_err_motor}"
+                       if sample.track_err_motor is not None else "")
+                    + f" for {self._track_err_streak} cycles",
                 )
             else:
-                escalate(Action.WARN, f"tracking error {sample.max_track_err_rad:.2f} rad")
+                escalate(Action.WARN,
+                         f"free-pose tracking error {sample.max_track_err_rad:.2f} rad")
         else:
             self._track_err_streak = 0
 

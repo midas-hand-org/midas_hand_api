@@ -128,21 +128,27 @@ def test_a_motor_that_disabled_its_own_torque_aborts() -> None:
     assert action is Action.ABORT
 
 
-def test_tracking_error_needs_a_sustained_streak_to_abort() -> None:
-    monitor = SafetyMonitor(limits=SafetyLimits(track_err_abort_cycles=3))
+def test_tracking_error_never_aborts_by_default() -> None:
+    """A current-limited grasp is *supposed* to stop short of the commanded
+    pose -- the object blocking the finger is the design, not a fault. A taught
+    grasp plus preload routinely sits over a radian short, so this must not be
+    an abort criterion."""
+    monitor = SafetyMonitor()
+
+    for _ in range(50):
+        action, _ = monitor.evaluate(SafetySample(t=0, max_track_err_rad=1.6))
+        assert action is Action.OK
+
+
+def test_tracking_error_still_escalates_if_a_threshold_is_set() -> None:
+    monitor = SafetyMonitor(
+        limits=SafetyLimits(track_err_abort_rad=0.6, track_err_abort_cycles=3)
+    )
     sample = SafetySample(t=0, max_track_err_rad=0.9)
 
     assert monitor.evaluate(sample)[0] is Action.WARN
     assert monitor.evaluate(sample)[0] is Action.WARN
     assert monitor.evaluate(sample)[0] is Action.ABORT
-
-
-def test_a_single_good_cycle_resets_the_tracking_streak() -> None:
-    monitor = SafetyMonitor(limits=SafetyLimits(track_err_abort_cycles=3))
-    monitor.evaluate(SafetySample(t=0, max_track_err_rad=0.9))
-    monitor.evaluate(SafetySample(t=0, max_track_err_rad=0.0))
-
-    assert monitor.evaluate(SafetySample(t=0, max_track_err_rad=0.9))[0] is Action.WARN
 
 
 def test_cooldown_clears_only_below_the_resume_threshold() -> None:

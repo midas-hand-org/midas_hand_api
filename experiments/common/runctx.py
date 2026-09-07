@@ -170,15 +170,29 @@ class RunContext:
     # -- shutdown ----------------------------------------------------------
 
     def install_signal_handlers(self) -> None:
-        """Request a clean stop on SIGINT/SIGTERM.
+        """Request a clean stop on SIGINT/SIGTERM, and escalate on a second one.
 
-        The handler only sets a flag: doing serial I/O from a signal handler is
-        how a shutdown ends up leaving a motor torqued on.
+        The first signal only sets a flag, because doing serial I/O from a
+        signal handler is how a shutdown ends up leaving a motor torqued on.
+
+        The second signal raises immediately. Installing a flag-only handler
+        replaces Python's default SIGINT behaviour, so without this escalation
+        Ctrl-C becomes inert whenever the loop is somewhere that does not check
+        the flag -- inside a long move, or blocked on input() at a prompt. The
+        raise still unwinds through the caller's finally, so teardown runs.
         """
 
         def handler(signum, _frame):
+            if self._stop_requested:
+                # Second time: the operator means it.
+                signal.signal(signum, signal.SIG_DFL)
+                print(f"\n[{self.experiment}] second interrupt -- stopping now")
+                raise KeyboardInterrupt
             self._stop_requested = True
-            print(f"\n[{self.experiment}] signal {signum} received; stopping at the next safe point...")
+            print(
+                f"\n[{self.experiment}] signal {signum} received; stopping at the "
+                f"next safe point. Press Ctrl-C again to stop immediately."
+            )
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:

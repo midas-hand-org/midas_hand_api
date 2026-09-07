@@ -70,7 +70,7 @@ def prompt_float(message: str, *, auto: Optional[float] = None) -> Optional[floa
             print("  Enter a number, 's' to skip this trial, or 'q' to stop.")
 
 
-def jog_to_target(rig, args, base_target, driven_idx):
+def jog_to_target(rig, ctx, args, base_target, driven_idx):
     """Let the operator nudge the measured joint until the dial reads mid-range.
 
     A lever test indicator has roughly 0.8 mm of usable travel. A pose chosen in
@@ -95,10 +95,15 @@ def jog_to_target(rig, args, base_target, driven_idx):
             timeout_s=args.timeout_s, dwell_s=0.2,
         )
         measured = rig.hand.read_pos()[driven_idx]
-        reply = input(
-            f"  joint {target[driven_idx]:+.4f} rad (measured {measured:+.4f}), "
-            f"step {step:.3f} > "
-        ).strip().lower()
+        if ctx.stop_requested:
+            raise KeyboardInterrupt("stop requested during jog")
+        try:
+            reply = input(
+                f"  joint {target[driven_idx]:+.4f} rad (measured {measured:+.4f}), "
+                f"step {step:.3f} > "
+            ).strip().lower()
+        except EOFError:
+            raise KeyboardInterrupt("stdin closed during jog")
         if reply == "":
             print(f"  target fixed at {target[driven_idx]:+.4f} rad")
             return target
@@ -167,7 +172,8 @@ def run_block(
         # motors burns the full timeout for no benefit.
         move_and_settle(rig, retract, tolerance_rad=args.retract_tolerance_rad,
                         velocity_threshold_rad_s=args.retract_velocity_rad_s,
-                        timeout_s=args.retract_timeout_s, motor_indices=sel)
+                        timeout_s=args.retract_timeout_s, motor_indices=sel,
+                        should_stop=lambda: ctx.stop_requested)
         # Velocity-only gate. Where the joint actually lands IS the measurement,
         # so demanding it reach a position tolerance first is both slow (it can
         # burn the whole timeout) and beside the point. Stillness is what the
@@ -176,6 +182,7 @@ def run_block(
             rig, target, tolerance_rad=None,
             velocity_threshold_rad_s=args.velocity_threshold,
             timeout_s=args.timeout_s, dwell_s=args.dwell_s, motor_indices=sel,
+            should_stop=lambda: ctx.stop_requested,
         )
         read_wall = rig.clock.wall()
         pos = rig.hand.read_pos()
@@ -224,8 +231,10 @@ def run_block(
                 ctx.event("STOPPED", block=block, trial=trial)
                 break
             remaining = args.trial_period_s - (rig.clock.monotonic() - trial_start)
-            if remaining > 0:
-                rig.clock.sleep(remaining)
+            while remaining > 0 and not ctx.stop_requested:
+                step = min(0.1, remaining)
+                rig.clock.sleep(step)
+                remaining -= step
     return values
 
 
@@ -251,7 +260,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "is re-mounted at a materially different radius between "
                              "time points, which a dowel-located holder is not.")
     parser.add_argument("--scale-span-rad", type=float, default=0.15)
-    parser.add_argument("--preload-rad", type=float, default=-0.05,
+    parser.add_argument("--preload-rad", type=float, default=-0.02,
                         help="How far past the jogged contact point the target sits, so "
                              "the needle is driven into its range rather than resting at "
                              "first touch. Signed: negative is further flexion, which is "
@@ -367,7 +376,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             reference_rad = float(args.target_rad)
             target_pose[idx] = reference_rad
         elif args.jog and not args.dry_run:
-            target_pose = jog_to_target(rig, args, target_pose, idx)
+            target_pose = jog_to_target(rig, ctx, args, target_pose, idx)
             reference_rad = float(target_pose[idx])
             target_pose[idx] = reference_rad + args.preload_rad
         poses.assert_within_mechanical_limits(target_pose, "target")
@@ -470,8 +479,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"  A change between time points is resolvable to +/-{1.96 * se * np.sqrt(2):.4f} mm,")
                 print("  which is the most sensitive wear metric in this battery.")
 
-        status = "completed"
-        return 0
+        # A stop request means the battery is partial, however tidily it ended.
+        status = "stopped" if ctx.stop_requested else "completed"
+        return 1 if ctx.stop_requested else 0
     except KeyboardInterrupt:
         status = "interrupted"
         print("\n  interrupted -- the trials taken so far are kept")

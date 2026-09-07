@@ -152,6 +152,7 @@ def move_and_settle(
     poll_interval_s: float = 0.02,
     dwell_s: float = 0.0,
     motor_indices: Optional[Sequence[int]] = None,
+    should_stop=None,
 ) -> Tuple[bool, float]:
     """Command a pose and wait for it to settle, on the injected clock.
 
@@ -184,6 +185,8 @@ def move_and_settle(
     settled_at: Optional[float] = None
 
     while clock.monotonic() < deadline:
+        if should_stop is not None and should_stop():
+            return False, clock.monotonic() - start
         pos, vel, _cur = hand.read_pos_vel_cur()
         if motor_indices is not None:
             sel = list(motor_indices)

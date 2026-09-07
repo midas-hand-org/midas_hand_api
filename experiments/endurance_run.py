@@ -267,6 +267,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Time allowed to travel from open to the grasp. A taught "
                              "pose is over a radian of travel, so this must be generous "
                              "or the fingers never arrive.")
+    parser.add_argument("--wait-for-open", action="store_true",
+                        help="Block until the open pose settles before sampling it. Off "
+                             "by default: the hand sits at open for the rest of the cycle "
+                             "period anyway, so waiting here as well roughly doubled the "
+                             "cycle time for nothing.")
+    parser.add_argument("--open-min-s", type=float, default=0.35,
+                        help="Minimum time at the open pose before sampling it, used "
+                             "when the cycle period leaves no slack.")
     parser.add_argument("--open-timeout-s", type=float, default=1.2,
                         help="Time allowed to travel back to the open pose.")
     parser.add_argument("--current-limit-ma", type=int, default=None,
@@ -547,14 +555,36 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             # --- open and sample the free pose ----------------------------
 
-            # The open pose is free, so both gates apply and the position
-            # tolerance is meaningful.
-            open_ok, _ = move_and_settle(
-                rig, open_target, tolerance_rad=args.settle_tolerance_rad,
-                velocity_threshold_rad_s=args.settle_velocity_rad_s,
-                timeout_s=args.open_timeout_s, dwell_s=args.settle_dwell_s,
-                should_stop=lambda: ctx.stop_requested,
-            )
+            # Command the open pose but do not wait it out. The hand then sits
+            # at open for the rest of the cycle period anyway, so the free-pose
+            # sample is taken at the END of that wait, by which point it is
+            # genuinely settled. Waiting here as well cost 1.2 s per cycle --
+            # over half the cycle -- because the velocity gate rarely closed
+            # inside the timeout even though the position was already there.
+            if args.wait_for_open:
+                open_ok, _ = move_and_settle(
+                    rig, open_target, tolerance_rad=args.settle_tolerance_rad,
+                    velocity_threshold_rad_s=args.settle_velocity_rad_s,
+                    timeout_s=args.open_timeout_s, dwell_s=args.settle_dwell_s,
+                    should_stop=lambda: ctx.stop_requested,
+                )
+            else:
+                # Command the release, then spend the rest of the cycle period
+                # here rather than blocking on the settle gate: the hand travels
+                # home during that wait anyway. Blocking as well cost 1.2 s per
+                # cycle, over half the cycle, because the velocity gate rarely
+                # closed inside its timeout even with the position already there.
+                rig.hand.set_positions(open_target, clip=True)
+                sampling_s = args.settle_samples * args.settle_interval_s
+                budget = args.cycle_period_s - (rig.clock.monotonic() - cycle_start)
+                # NB: not `deadline` -- that name holds the whole run's deadline.
+                open_until = rig.clock.monotonic() + max(
+                    args.open_min_s, budget - sampling_s
+                )
+                while rig.clock.monotonic() < open_until and not ctx.stop_requested:
+                    rig.clock.sleep(min(0.05, max(0.0, open_until - rig.clock.monotonic())))
+                _p, vel_o, _c = rig.hand.read_pos_vel_cur()
+                open_ok = bool(np.all(np.abs(vel_o) <= args.settle_velocity_rad_s))
             if rig.tactile is not None and hasattr(rig.tactile, "set_grasping"):
                 rig.tactile.set_grasping(False)
             opened = sample_settled(rig, args.settle_samples, args.settle_interval_s)

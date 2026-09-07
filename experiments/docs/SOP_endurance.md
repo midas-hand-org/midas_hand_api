@@ -8,49 +8,73 @@ comparable.
 
 ## 1. The object
 
-This is the biggest confound in the whole experiment: **if the object softens
-over ~31,000 compressions, the falling grasp force looks exactly like a
-degrading hand.**
+The object is the biggest confound in this experiment: **if it softens over
+~31,000 compressions, the falling grasp force looks exactly like a degrading
+hand.** Everything below follows from that.
 
-**Use a platinum-cure silicone sleeve, Shore A 40–50, ~7 mm wall, over a
-6061-T6 aluminium core** (core Ø36 mm, OD Ø50 mm, length 90 mm).
+### If you are using a paper/cardboard box
 
-| Material | Verdict |
-|---|---|
-| Platinum-cure silicone 40–50A | **Use this.** Compression set typically < 5 %; no plasticiser; stable 25–50 °C. |
-| Printed TPU 95A | Reject. Mullins effect and cyclic softening are largest in the first few thousand cycles — exactly the window that would masquerade as hand drift. |
-| EPDM / neoprene / EVA foam | Reject. Significant permanent compression set. |
-| Cast polyurethane 60A | Acceptable second choice. |
-| Plush toy (v1) | Reject for a long run. Fibre matting and compaction are uncontrolled. |
+Workable, and fine for the rehearsal, but be clear-eyed about the trade:
+cardboard **plastically deforms and fatigues**. Panels crease, corners round
+over, and the stiffness at cycle 30,000 is not the stiffness at cycle 1. It is
+also hygroscopic, so an overnight humidity swing changes it further.
 
-Sanity check: at the 600 mA limit expect a few newtons per fingertip over ~1 cm²,
-i.e. 30–80 kPa. On 40A silicone (E ≈ 1.5 MPa) that is 2–5 % strain, ~0.15–0.35 mm
-indentation on a 7 mm wall — well inside the safe regime.
+Consequences, and what to do about them:
 
-**Measure the compliance, don't assert it.** Before and after the run: scribe
-three sites (under the index, middle and thumb contacts), mount the object in a
-vise, and with a plunger indicator on a Ø10 mm hemispherical indenter, zero at
-100 g preload then add 500 g and record indentation at 5 s and 30 s. Five
-repeats per site.
+- **Grasp-force drift becomes partly a property of the box.** Do not report it
+  as a hand result unless the pre/post check below says the box held up.
+- **Everything else is unaffected**: actuator temperature, open-pose tracking
+  error, comm integrity, hardware errors, and the before/after repeatability
+  battery. Those carry the reliability claim on their own, so the run is still
+  worth doing.
+- **Choose the stiffest box you have** — a small, full, taped-shut one deforms
+  far less than an empty one. Grasp across a corner or an edge rather than a
+  flat panel; panel buckling is nonlinear and hysteretic.
+- **Expect to say so in the paper.** A sentence like *"the compliant object was
+  a closed cardboard box; its indentation stiffness changed by X% over the run,
+  so normalised grasp force is reported as an upper bound on hand-side drift"*
+  is honest and costs nothing. Silently reporting box fatigue as hand data does
+  not survive review.
 
-> **Pre-registered rule:** if any site changes by > 5 %, report the Fz result
-> with an explicit caveat. If < 5 %, put the bound in the caption: *"object
-> compliance changed by < 5 % over the run (3 sites, 5 repeats, 500 g / Ø10 mm
-> indenter)."* That one sentence removes the confound.
+If a longer-lived object is available later, a platinum-cure silicone sleeve
+(Shore A 40-50, ~7 mm wall) over an aluminium core is the right answer:
+compression set under 5%, no plasticiser, stable across 25-50 °C. Printed TPU is
+*not* — its cyclic softening is largest in the first few thousand cycles,
+precisely the window that would masquerade as hand drift.
 
-Also record object mass before/after (±0.1 g), macro photos of the three contact
-sites, and the IPA-clean log.
+### Measure the object, do not assert it
+
+Before and after the run, with equipment you already have:
+
+1. Scribe three sites on the box, one under each of the index, middle and thumb
+   contacts, indexed so you can find them again.
+2. Rest a plunger indicator with a ~Ø10 mm hemispherical tip on a mark.
+3. Zero at a light preload, add a known weight (500 g works), record indentation
+   at 5 s and again at 30 s. The second reading catches creep.
+4. Five repeats per site.
+
+> **Decide the rule before you look at the result:** if any site changes by more
+> than 5%, the grasp-force drift is reported with an explicit caveat naming the
+> object. Under 5%, put the bound in the caption.
+
+Also record: object mass before/after (±0.1 g), macro photos of the three
+contact sites, and note whether the box was replaced or re-oriented at any point
+(it must not be).
 
 ---
 
 ## 2. Fixturing
 
-- Aluminium core through-bolted to a post, post clamped into the **third dowel
-  bushing set on the same baseplate as the hand**. Zero relative motion between
-  hand base and object base by construction.
-- Rotational key on the core so the same sleeve surface faces the fingers.
-- **Two ArUco fiducials in the fixed camera's view** — one on the palm mount, one
-  on the object. These give a free post-hoc check that neither moved.
+The requirement is simply that **the object cannot move relative to the hand**,
+and that you can prove it afterwards.
+
+- Clamp or bolt the object to the same surface the hand is mounted on. A box can
+  be taped and clamped to a block; what matters is that it does not creep.
+- Mark the object's footprint on the bench so any shift is visible.
+- Keep the camera fixed and get both the hand mount and the object in frame. Two
+  printed fiducials (ArUco or just high-contrast crosses) give a free post-hoc
+  check that neither moved. If you have no camera, at least photograph the
+  marked footprint at t = 0 and t = 12 h.
 
 ---
 

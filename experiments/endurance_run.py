@@ -247,7 +247,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "hand, then press Enter to capture that pose as the grasp. "
                              "--grasp-depth only scales a coded pose and cannot know "
                              "what is in the fixture.")
-    parser.add_argument("--grasp-preload-rad", type=float, default=-0.20,
+    parser.add_argument("--grasp-preload-rad", type=float, default=-0.10,
                         help="Extra flexion applied to every digit beyond the jogged "
                              "pose, so each cycle presses INTO the object rather than "
                              "stopping where it first touched. Signed; negative is "
@@ -288,6 +288,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Position P gain. Defaults to the hand config (800).")
     parser.add_argument("--grasp-depth", type=float, default=1.0,
                         help="Scales the closed pose; tune until contact motors saturate.")
+    parser.add_argument("--settle-dwell-s", type=float, default=0.12,
+                        help="Stillness must hold for this long before a move counts as "
+                             "arrived. Without it a single low reading during the "
+                             "acceleration ramp ends the move early: observed cycles "
+                             "where a finger stopped at -0.075 rad instead of -1.42, "
+                             "brushing the object and retreating.")
     parser.add_argument("--settle-samples", type=int, default=5)
     parser.add_argument("--settle-tolerance-rad", type=float, default=0.05,
                         help="Position gate for the free (open) pose only.")
@@ -485,6 +491,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     total_cycles = args.max_cycles or (
         int(args.duration_h * 3600 / args.cycle_period_s)
         if args.cycle_period_s > 0 else 10**9)
+    progress_every = max(1, min(500, total_cycles // 20))
     t0 = rig.clock.monotonic()
     deadline = t0 + args.duration_h * 3600.0
     baseline_fz: Dict[str, float] = {}
@@ -511,7 +518,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             closed_ok, _ = move_and_settle(
                 rig, grasp, tolerance_rad=None,
                 velocity_threshold_rad_s=args.settle_velocity_rad_s,
-                timeout_s=args.close_timeout_s, dwell_s=0.0,
+                timeout_s=args.close_timeout_s, dwell_s=args.settle_dwell_s,
                 should_stop=lambda: ctx.stop_requested,
             )
             # --hold-s bounds only the time spent PRESSING, from arrival to the
@@ -539,7 +546,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             open_ok, _ = move_and_settle(
                 rig, open_target, tolerance_rad=args.settle_tolerance_rad,
                 velocity_threshold_rad_s=args.settle_velocity_rad_s,
-                timeout_s=args.open_timeout_s, dwell_s=0.0,
+                timeout_s=args.open_timeout_s, dwell_s=args.settle_dwell_s,
                 should_stop=lambda: ctx.stop_requested,
             )
             if rig.tactile is not None and hasattr(rig.tactile, "set_grasping"):
@@ -695,7 +702,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 action=action.value,
                 tactile_ok=bool(fz_closed is not None),
             )
-            if cycle % 500 == 0:
+            if cycle % progress_every == 0:
                 print(
                     f"cycle {cycle:6d}/{total_cycles}  "
                     f"{elapsed/3600:5.2f} h  {float(np.max(temps)):4.0f} C  "

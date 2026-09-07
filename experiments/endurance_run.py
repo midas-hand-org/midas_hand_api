@@ -96,7 +96,9 @@ def jog_grasp(rig, ctx, args, start_pose):
     target = np.asarray(start_pose, dtype=float).copy()
     step = args.jog_step_rad
     sel = "all"
-    print("\n  Shape the grasp on the object.")
+    print("\n  Shape the grasp on the object, starting from the open hand.")
+    print("  Close in until each pad just touches -- do NOT press in here;")
+    print("  --grasp-preload-rad does that on every cycle.")
     print("    f / e   flex / extend the selection by the current step")
     print("    t i m r select thumb / index / middle / ring;  a = all")
     print("    + / -   double / halve the step")
@@ -425,7 +427,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         grasp = np.asarray(loaded["grasp_pose_rad"], dtype=float)
         grasp_source = f"loaded from {pose_file}"
     elif args.jog_grasp and not args.dry_run:
-        grasp = jog_grasp(rig, ctx, args, grasp)
+        # Start from the open hand, not the coded grasp: that pose is already
+        # flexed and can be pressing hard against the object or the palm before
+        # you have touched anything, which makes the live current meaningless.
+        grasp = jog_grasp(rig, ctx, args, poses.open_pose())
         grasp_source = "jogged on the object"
         if pose_file is not None:
             pose_file.parent.mkdir(parents=True, exist_ok=True)

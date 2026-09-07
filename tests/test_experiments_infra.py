@@ -476,3 +476,81 @@ def test_contact_experiments_keep_the_current_limited_mode() -> None:
         assert rig.hand.config.operating_mode == ct.OPERATING_MODE_CURRENT_BASED_POSITION
     finally:
         rig.close()
+
+
+# --- session durability ---------------------------------------------------
+
+
+def _run_repeatability(tmp_path, monkeypatch, *, blow_up_with=None):
+    """Run a short dry-run session, optionally interrupted mid-battery."""
+    import experiments.repeatability as rep
+
+    if blow_up_with is not None:
+        real_block = rep.run_block
+
+        def exploding(*a, **kw):
+            real_block(*a, **kw)
+            raise blow_up_with()
+
+        monkeypatch.setattr(rep, "run_block", exploding)
+
+    argv = [
+        "--dry-run", "--phase", "baseline", "--digit", "index",
+        "--trials", "5", "--scale-points", "0", "--backlash-trials", "0",
+        "--out-dir", str(tmp_path),
+    ]
+    try:
+        rep.main(argv)
+    except BaseException:
+        pass
+    runs = sorted(tmp_path.glob("*_repeatability_*"))
+    assert runs, "no run directory was created"
+    return runs[0]
+
+
+def test_identity_manifest_is_written_before_any_trial(tmp_path, monkeypatch) -> None:
+    """campaign.py identifies a run by its manifest, so a session that dies
+    part-way must still say which phase and digit it was."""
+    import yaml
+
+    run = _run_repeatability(tmp_path, monkeypatch, blow_up_with=KeyboardInterrupt)
+    manifest = yaml.safe_load((run / "run.yaml").read_text())
+
+    assert manifest["phase"] == "baseline"
+    assert manifest["digit"] == "index"
+    assert manifest["status"] == "started"
+
+
+def test_interrupted_session_keeps_its_trials_and_is_discoverable(tmp_path, monkeypatch) -> None:
+    import yaml
+
+    from experiments.analysis.campaign import discover
+    from experiments.common.telemetry import read_csv_rows
+
+    run = _run_repeatability(tmp_path, monkeypatch, blow_up_with=KeyboardInterrupt)
+
+    assert read_csv_rows(run / "trials.csv"), "readings taken before the interrupt were lost"
+    end = yaml.safe_load((run / "run_end.yaml").read_text())
+    assert end["status"] == "interrupted"
+
+    campaign = discover([run])
+    assert [(p.phase, p.digit) for p in campaign.repeatability] == [("baseline", "index")]
+
+
+def test_an_unexpected_failure_is_recorded_rather_than_silent(tmp_path, monkeypatch) -> None:
+    import yaml
+
+    run = _run_repeatability(tmp_path, monkeypatch, blow_up_with=RuntimeError)
+    end = yaml.safe_load((run / "run_end.yaml").read_text())
+
+    assert end["status"] == "failed"
+
+
+def test_completed_session_reports_completed(tmp_path, monkeypatch) -> None:
+    import yaml
+
+    run = _run_repeatability(tmp_path, monkeypatch)
+    end = yaml.safe_load((run / "run_end.yaml").read_text())
+
+    assert end["status"] == "completed"
+    assert end["results"]["repeatability"]["n"] == 5

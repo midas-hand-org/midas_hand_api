@@ -152,13 +152,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-cycles", type=int, default=None)
     parser.add_argument("--cycle-period-s", type=float, default=1.40,
                         help="1.40 s = 42.9 cycles/min, matching the arXiv v1 run.")
+    parser.add_argument("--position-d-gain", type=int, default=200,
+                        help="Position D gain, below the hand default of 500. At 500 a "
+                             "free joint self-oscillates -- measured 90 mrad p-p at the "
+                             "PIP with 60 mA of chatter. The open-pose tracking error is "
+                             "measured with the finger unloaded, which is exactly that "
+                             "condition, so 500 would corrupt the primary wear metric "
+                             "for all 31k cycles.")
+    parser.add_argument("--position-p-gain", type=int, default=None,
+                        help="Position P gain. Defaults to the hand config (800).")
     parser.add_argument("--grasp-depth", type=float, default=1.0,
                         help="Scales the closed pose; tune until contact motors saturate.")
     parser.add_argument("--settle-samples", type=int, default=5)
     parser.add_argument("--settle-tolerance-rad", type=float, default=0.05,
                         help="Position gate for the free (open) pose only.")
-    parser.add_argument("--settle-velocity-rad-s", type=float, default=0.05,
-                        help="Velocity gate for both poses (~2 velocity counts).")
+    parser.add_argument("--settle-velocity-rad-s", type=float, default=0.10,
+                        help="Stillness gate for both poses, rad/s. Must clear the "
+                             "encoder quantisation floor: a stationary joint still "
+                             "reports 1-2 counts (0.024-0.048 rad/s), so a 0.05 gate "
+                             "across 13 motors essentially never closes and every move "
+                             "silently runs to its timeout instead.")
     parser.add_argument("--settle-interval-s", type=float, default=0.02)
     parser.add_argument("--stream-every", type=int, default=100,
                         help="Write full telemetry for one cycle in every N.")
@@ -234,6 +247,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     stream = RotatingCsvWriter(ctx.run_dir / "stream", "stream", stream_columns(n)).open()
 
     health = bring_up(rig, enable_torque=True)
+    # Gains are the experimental condition: set them explicitly and read them
+    # back rather than inheriting the config default and assuming.
+    p_gain = (args.position_p_gain if args.position_p_gain is not None
+              else rig.hand.config.position_p_gain)
+    rig.hand.set_gains(p=int(p_gain), d=int(args.position_d_gain))
+    if not rig.simulated:
+        lo = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 84)
+        hi = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 85)
+        dlo = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 80)
+        dhi = rig.hand.dxl_client.read_byte_data(rig.hand.motor_ids, 81)
+        readback = {int(m): {"p": lo.get(m, 0) + 256 * hi.get(m, 0),
+                             "d": dlo.get(m, 0) + 256 * dhi.get(m, 0)}
+                    for m in rig.hand.motor_ids}
+        wrong = [m for m, g in readback.items()
+                 if g["p"] != int(p_gain) or g["d"] != int(args.position_d_gain)]
+        if wrong:
+            raise RuntimeError(f"gain readback mismatch on motors {wrong}: {readback}")
+        health["gains_readback"] = readback
+    health["gains"] = {"p": int(p_gain), "d": int(args.position_d_gain)}
+    print(f"gains: P={int(p_gain)} D={int(args.position_d_gain)} "
+          f"(hand default D is {rig.hand.config.position_d_gain}, which oscillates)")
     ctx.write_manifest(
         {
             "operator": args.operator,

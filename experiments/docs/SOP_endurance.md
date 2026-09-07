@@ -79,7 +79,13 @@ Tune `--grasp-depth` on the actual object until all four criteria hold:
 1. Calibration SHA-256 matches the pinned baseline.
 2. `hand.ping()` returns all 13; `verify_models()` empty.
 3. All hardware error status bytes zero.
-4. Torque-enable readback 1 on all 13; goal current 600; P/I/D = 800/0/500.
+4. Torque-enable readback 1 on all 13; goal current 600; **P/I/D = 800/0/200**.
+   Note the D: the hand's configured default is 500, at which a free joint
+   self-oscillates (90 mrad peak-to-peak measured at the PIP, ~4.8 mm at the
+   fingertip, 60 mA of chatter). The open-pose tracking error is taken with the
+   finger unloaded, which is exactly that condition, so D=500 would corrupt the
+   primary wear metric across all 31k cycles. The runner sets 200 itself and
+   reads it back from all 13 motors, aborting on a mismatch.
 5. **USB latency timer = 1 ms** (`cat /sys/bus/usb-serial/devices/<tty>/latency_timer`).
    At the 16 ms default the control rate silently caps near 62.5 Hz. Fix with
    `./setup_dynamixel_latency.sh`.
@@ -87,15 +93,31 @@ Tune `--grasp-depth` on the actual object until all four criteria hold:
 7. Paxini: all four fingers enumerate; **one** `recalibrate()` done with nothing
    touching the pads; 60 s open-hand check shows per-taxel Fz in [0, 0.2] N and
    **zero wrapped samples**.
-8. Baseline health check complete and archived.
+8. Baseline integrity recorded: `python examples/smoke_test.py`, plus the
+   calibration hash appended to `~/midas_experiments/calibration_log.txt`. It
+   must match the hash taken at the repeatability baseline.
 9. Object compliance check done; object and fingertips IPA-cleaned and photographed.
-10. All motors at 32 ± 2 °C.
+10. Motors in a *similar* thermal state to the repeatability baseline, and the
+    temperatures recorded either way. Matching the conditions matters more than
+    hitting any particular number, and the register only resolves 1 °C.
 11. Camera: position taped and marked, **manual** focus/exposure/white balance,
     both fiducials in frame, ≥ 12 h of storage and mains power.
 12. ≥ 20 GB free; logger verified for 60 s.
 13. Host suspend disabled (`systemd-inhibit` or equivalent).
-14. **300-cycle rehearsal completed, then counter reset and the real run started
-    without touching anything.**
+14. **300-cycle rehearsal completed**, and its `cycles.csv` checked for all of:
+    `cur_hold_mean_ma` at the 600 mA limit (otherwise re-tune `--grasp-depth`);
+    `closed_settled` and `open_settled` both 1 on every cycle; `n_wrapped_*`
+    exactly 0; `n_active_*` around 8-15 per finger; `comm_failures` and
+    `comm_stale` 0; `period_s` close to 1.40. Then reset and start the real run
+    without touching anything.
+
+> **The settle flags are not a formality.** The gate compares measured velocity
+> against a threshold, and a stationary joint still reports 1-2 encoder counts
+> (0.024-0.048 rad/s). The gate was previously 0.05 rad/s across all 13 motors,
+> which essentially never closed: every move ran to its timeout and every sample
+> was taken at an arbitrary moment rather than at a settled pose. It is now 0.10.
+> If the rehearsal shows `settled=0`, stop and raise it further -- the data is
+> worthless otherwise, and it will look perfectly normal.
 
 ---
 
@@ -110,6 +132,13 @@ python -m experiments.endurance_run --duration-h 12 \
     --operator <initials> \
     --object "silicone 45A sleeve, 7 mm wall, over 36 mm alu core" \
     --grasp-depth 1.0
+```
+
+Before either, the 5-minute rehearsal:
+
+```bash
+python -m experiments.endurance_run --max-cycles 215 \
+    --operator <initials> --object "<what is in the fixture>"
 ```
 
 Monitor from another terminal with `watch -n5 cat <run_dir>/progress.json`.

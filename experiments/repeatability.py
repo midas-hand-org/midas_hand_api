@@ -171,6 +171,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--sim-seed", type=int, default=0)
     args = parser.parse_args(argv)
 
+    results: dict = {}
+    writer = None
+    status = "failed"
     rig = build_rig(dry_run=args.dry_run, hand_port=args.hand_port,
                     config_path=args.config, operating_mode=args.operating_mode)
     # bring_up() enables torque, so every path out of here must disable it.
@@ -181,6 +184,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                  profile_acceleration_rad_s2=20.0, recalibrate_tactile=False)
         sim_rng = np.random.default_rng(args.sim_seed)
         writer = CsvTableWriter(ctx.run_dir / "trials.csv", columns(rig.n_motors)).open()
+
+        # Written before any trial. Across 100 manual readings an operator will
+        # sooner or later Ctrl-C, and without an identity manifest campaign.py
+        # cannot tell what phase or digit the surviving trials.csv belongs to.
+        ctx.write_manifest({
+            "phase": args.phase, "digit": args.digit, "operator": args.operator,
+            "simulated": rig.simulated, "settings": vars(args),
+            "config": config_snapshot(rig.hand.config),
+            "status": "started",
+        })
 
         mode_names = {0: "current", 1: "velocity", 3: "position",
                       4: "extended position", 5: "current-based position",
@@ -195,10 +208,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         print("Mount the indicator on the rigid tab, not on the tactile pad: the")
         print("elastomer creeps under load and the creep reads as degradation.")
-        print("Use a lever indicator with <=0.3 N measuring force -- a 1.5 N plunger")
-        print("applies more torque than this hand's 0.02 N.m breakaway torque.\n")
+        print("In position mode a constant measuring force is a constant offset and")
+        print("cancels in a spread, so a plunger indicator is acceptable here.\n")
 
-        results = {}
         driven = (
             poses.THUMB_MOTORS[0] if args.digit == "thumb" else poses.FINGER_MOTORS[args.digit][0]
         )
@@ -281,18 +293,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"  A change between time points is resolvable to +/-{1.96 * se * np.sqrt(2):.4f} mm,")
                 print("  which is the most sensitive wear metric in this battery.")
 
-        writer.close()
-        ctx.write_manifest({
-            "phase": args.phase, "digit": args.digit, "operator": args.operator,
-            "simulated": rig.simulated, "settings": vars(args),
-            "config": config_snapshot(rig.hand.config), "results": results,
-        })
-        ctx.close()
-        rig.close()
-        print(f"\nWrote {ctx.run_dir}")
+        status = "completed"
         return 0
+    except KeyboardInterrupt:
+        status = "interrupted"
+        print("\n  interrupted -- the trials taken so far are kept")
+        return 1
     finally:
+        if writer is not None:
+            writer.close()
+        ctx.write_manifest(
+            {
+                "phase": args.phase, "digit": args.digit, "operator": args.operator,
+                "simulated": rig.simulated, "settings": vars(args),
+                "config": config_snapshot(rig.hand.config),
+                "results": results, "status": status,
+            },
+            name="run_end.yaml",
+        )
+        ctx.close()
         rig.close()  # torque off, port closed, whatever happened above
+        print(f"\nWrote {ctx.run_dir}  [{status}]")
 
 
 if __name__ == "__main__":

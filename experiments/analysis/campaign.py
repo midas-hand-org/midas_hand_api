@@ -509,6 +509,17 @@ def discover(paths: Sequence[Path]) -> Campaign:
 
 IDENTICAL_MODULES = ("index", "middle", "ring")
 
+#: Key under which section_repeatability stores its cross-digit aggregate. It is
+#: kept in the same mapping for convenience but is NOT shaped like a digit's
+#: comparisons, so every consumer that walks the per-digit results must skip it.
+POOLED_KEY = "_pooled"
+
+
+def per_digit_items(sigma):
+    """Iterate only the genuine per-digit entries of a repeatability result."""
+
+    return ((d, c) for d, c in sigma.items() if not d.startswith("_"))
+
 
 def pooled_sigma(points) -> Optional[Dict[str, Any]]:
     """Pool sample variances across digits of the same design.
@@ -1217,10 +1228,34 @@ def section_repeatability(report: Report, campaign: Campaign, alpha: float) -> D
         results[digit] = per_digit
 
     # -- pooled across the identical finger modules ------------------------
+    #
+    # A comparison must pool over the SAME digits on both sides: index+middle at
+    # one phase against index+middle+ring at another would shift the pooled
+    # spread purely by changing membership, not because the hand changed. So the
+    # display pools whatever each phase has, but every comparison is recomputed
+    # over the intersection of that pair.
+    def pool_for(phase, digits=IDENTICAL_MODULES):
+        pts = [campaign.point(d, phase) for d in digits]
+        return pooled_sigma([q for q in pts if q is not None])
+
+    def compare_pair(after_phase, before_phase):
+        shared = [
+            d for d in IDENTICAL_MODULES
+            if campaign.point(d, after_phase) is not None
+            and campaign.point(d, before_phase) is not None
+        ]
+        if len(shared) < 2:
+            return None, shared
+        return (
+            pooled_comparison(
+                pool_for(after_phase, shared), pool_for(before_phase, shared), alpha=alpha
+            ),
+            shared,
+        )
+
     pooled = {}
     for phase in PHASES:
-        pts = [campaign.point(d, phase) for d in IDENTICAL_MODULES]
-        got = pooled_sigma([q for q in pts if q is not None])
+        got = pool_for(phase)
         if got:
             pooled[phase] = got
     if len(pooled) >= 2:
@@ -1237,10 +1272,15 @@ def section_repeatability(report: Report, campaign: Campaign, alpha: float) -> D
                            f"{g['spread_ratio']:>22.2f}")
         report.add()
         for phase in ("post_endurance", "post_impact"):
-            cmp = pooled_comparison(pooled.get(phase), pooled.get("baseline"), alpha=alpha)
+            cmp, shared = compare_pair(phase, "baseline")
             if not cmp:
+                if campaign.point("index", phase) is not None:
+                    report.add(f"  {phase} vs baseline: too few shared identical fingers "
+                               f"to pool ({', '.join(shared) or 'none'});")
+                    report.add("    use the per-digit comparison above.")
+                    report.add()
                 continue
-            report.add(f"  {phase} vs baseline  (pooled)")
+            report.add(f"  {phase} vs baseline  (pooled over {', '.join(shared)})")
             report.add(f"    sigma  {cmp['sigma_before']:.5f} -> {cmp['sigma_after']:.5f} mm"
                        f"   ratio {cmp['sigma_ratio']:.3f}")
             if "f_stat" in cmp:
@@ -1251,12 +1291,10 @@ def section_repeatability(report: Report, campaign: Campaign, alpha: float) -> D
                 report.add(f"    minimum detectable ratio at this df: "
                            f"{cmp['min_detectable_ratio']:.3f}")
             report.add()
-        results["_pooled"] = {
+        results[POOLED_KEY] = {
             "per_phase": pooled,
-            "post_endurance_vs_baseline": pooled_comparison(
-                pooled.get("post_endurance"), pooled.get("baseline"), alpha=alpha),
-            "post_impact_vs_baseline": pooled_comparison(
-                pooled.get("post_impact"), pooled.get("baseline"), alpha=alpha),
+            "post_endurance_vs_baseline": compare_pair("post_endurance", "baseline")[0],
+            "post_impact_vs_baseline": compare_pair("post_impact", "baseline")[0],
         }
         if any(g["spread_ratio"] > 2.0 for g in pooled.values()):
             report.add("  ! the per-finger spreads differ by more than 2x, so they may not")
@@ -1615,11 +1653,7 @@ def claim_sentences(
             "is about 2.61 s, so R = 3s is the more conservative statistic by 15%.",
         ))
 
-    for digit, comparisons in sigma.items():
-        # Keys beginning with "_" are cross-digit aggregates (the pooled block),
-        # not a digit's own comparisons; they have no per-digit points to look up.
-        if digit.startswith("_"):
-            continue
+    for digit, comparisons in per_digit_items(sigma):
         for label, cmp in comparisons.items():
             if "unavailable" in cmp or "sigma_ratio_upper" not in cmp:
                 continue
@@ -1831,9 +1865,9 @@ def latex_blocks(
     lines.append(
         f"% digit & comparison & sigma ratio & F & p & {conf} upper bound & min detectable"
     )
-    for digit, comparisons in sigma.items():
+    for digit, comparisons in per_digit_items(sigma):
         for label, cmp in comparisons.items():
-            if "unavailable" in cmp:
+            if not cmp or "unavailable" in cmp:
                 continue
             p = "--" if cmp.get("p") is None else f"{cmp['p']:.3f}"
             f_stat = "--" if cmp.get("F") is None else f"{cmp['F']:.3f}"
@@ -1944,9 +1978,9 @@ def build_report(
         report.add()
     unbounded = [
         f"{digit} {label}"
-        for digit, comparisons in sigma.items()
+        for digit, comparisons in per_digit_items(sigma)
         for label, cmp in comparisons.items()
-        if "unavailable" not in cmp and "sigma_ratio_upper" not in cmp
+        if cmp and "unavailable" not in cmp and "sigma_ratio_upper" not in cmp
     ]
     if unbounded:
         # A repeatability claim without its bound is the overclaim this module

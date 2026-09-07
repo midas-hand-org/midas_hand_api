@@ -1,8 +1,31 @@
 # SOP — Repeatability and backlash battery
 
-Run **unchanged** at three time points: `baseline`, `post_endurance`, `post_impact`.
-Using one battery at three times is what makes the endurance and impact results
-comparable; changing anything between time points invalidates the comparison.
+Run at three time points: `baseline`, `post_endurance`, `post_impact`. The
+**protocol** is identical every time — changing it invalidates the comparison —
+but the **digit set narrows** at the last one.
+
+| time point | digits | why |
+|---|---|---|
+| `baseline` | index, middle, ring, thumb | the single pre-test reference for everything |
+| `post_endurance` | index, middle, ring, thumb | pooled endurance claim; also serves as the pre-impact reference |
+| `post_impact` | index **+ one unstruck finger** | only the index is struck; the second finger is a control |
+
+There is **one baseline only**. `post_endurance` doubles as the pre-impact
+reference, so no second pre-test is needed: `baseline → post_endurance` gives the
+endurance claim and `post_endurance → post_impact` gives the impact claim.
+
+**Why a control finger at post_impact.** Comparing the index against itself
+across two sessions is confounded by anything that changed between them —
+temperature, operator, indicator re-mount. A finger measured in the *same*
+session that was never struck absorbs all of that: if the index moves and the
+control does not, the impact did it. Index alone is still defensible, because the
+primary impact evidence is the cumulative-residual trend from the capture data
+rather than the dial, but the control costs 20 minutes and removes the argument.
+
+`campaign.py` pools comparisons over the digits present in **both** phases, so a
+narrowed post-impact set is handled correctly rather than being compared against
+a differently-composed pool. With index only it says so and points at the
+per-digit comparison instead.
 
 Operator time: about **1.5–2 h** per time point — essentially all of it hands-on
 dial reading, ~25 min per digit for four digits. The integrity check takes
@@ -93,8 +116,14 @@ particular number, and temperature resolution is only 1 °C.
 ## 3. Dial battery — all four digits
 
 ```bash
+# baseline and post_endurance: all four
 for d in index middle ring thumb; do
     python -m experiments.repeatability --phase baseline --digit $d
+done
+
+# post_impact: the struck digit plus one unstruck control
+for d in index middle; do
+    python -m experiments.repeatability --phase post_impact --digit $d
 done
 ```
 

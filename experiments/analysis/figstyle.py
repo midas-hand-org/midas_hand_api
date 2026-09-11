@@ -47,6 +47,27 @@ def require_matplotlib():
     return plt
 
 
+def apply_ieee_style(plt) -> None:
+    """Text conventions for an IEEE conference figure (IEEEtran).
+
+    Times-compatible serif to match the body text: Nimbus Roman (URW Times),
+    then Liberation Serif (Times New Roman metrics), then STIX. Text no smaller
+    than the 8 pt caption at final size, mathtext in STIX so Greek and symbols
+    match, and TrueType (Type 42) embedding so IEEE PDF eXpress does not reject
+    Type 3 fonts. Call after :func:`require_matplotlib`.
+    """
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.serif": ["Nimbus Roman", "Liberation Serif", "Times New Roman", "STIXGeneral", "DejaVu Serif"],
+        "mathtext.fontset": "stix",
+        "font.size": 8.0, "axes.titlesize": 8.0, "axes.labelsize": 8.0,
+        "xtick.labelsize": 8.0, "ytick.labelsize": 8.0, "legend.fontsize": 8.0,
+        "pdf.fonttype": 42, "ps.fonttype": 42,
+        "axes.unicode_minus": False,
+    })
+
+
 def save(fig, out_dir, stem: str) -> list:
     """Write PDF (for LaTeX) and PNG (for slides)."""
 

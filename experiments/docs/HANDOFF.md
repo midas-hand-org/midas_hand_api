@@ -1,9 +1,10 @@
 # Handoff — ICRA reliability campaign
 
-State as of **7 Sep 2026**. Branch `ICRA_test`, 24 commits ahead of `main`.
+State as of **9 Sep 2026**. Branch `ICRA_test`; the impact work is uncommitted.
 
-Covers the repeatability → endurance → repeatability arc for paper section IV-C.
-The impact experiment (section IV-A) is built but **not yet run**.
+Covers the repeatability → endurance → repeatability arc for paper section IV-C
+and the impact block for section IV-A (run 7 Sep; see §5 item 7). Still open:
+the post-impact dial battery and every `dial_mm` transcription.
 
 ---
 
@@ -129,17 +130,36 @@ Figure: `figures/fig_endurance_paper.pdf` (single ICRA column, four panels).
 
 ## 5. Open items
 
-**1. The post-endurance runs are labelled `phase: baseline`.** They started
-14:48–15:10; the endurance run ended ~14:19, so they are physically
-post-endurance. As labelled, `campaign.py` sees eight baseline runs, no
-post-endurance, and cannot produce a single before/after comparison. Fix by
-setting `phase: post_endurance` in each `run.yaml` and `run_end.yaml` for the
-four runs listed above.
+**1. Done (10 Sep): the four post-endurance runs are relabelled `phase: post_endurance`**
+(`run.yaml` and `run_end.yaml`, originals kept as `*.orig`, audit entry under
+`corrections`).
 
-**2. `dial_mm` is empty in every repeatability run.** The battery films the
-needle rather than prompting, so the column is filled in afterwards from the
-video, using the `t_read_wall` timestamp and the on-screen `TRIAL n` marker. **No
-repeatability statistics exist until this is done.**
+**2. Done (10 Sep): `dial_mm` is filled for all nine batteries** from
+`~/midas_experiments/Repeatability_Data.xlsx` (sheet per digit and time point,
+100 rows in trial order; the dial counts 0.0005 in, read to 0.1 count = 1.27 µm).
+`trials.csv.orig` keeps the empty originals. The ring post-impact battery is
+`20260907-175701` (the 17:56 run is a 2-trial abort). Results, R = 3σ:
+
+| digit | baseline | post_endurance | post_impact |
+|---|---|---|---|
+| ring | **unusable: σ = 357 µm, range 3.6 mm** — indicator not engaged or wrong run | σ 6.2 µm, R 18 µm | σ 7.4 µm, R 22 µm |
+| middle | σ 10.1 µm | σ 6.7 µm | — |
+| thumb | σ 16.2 µm | σ 6.8 µm | — |
+| index | see report | see report | — |
+
+Ring post_impact vs post_endurance: σ ratio 1.20, F(99,99) = 1.44, p = 0.074;
+95 % one-sided bound: σ grew by no more than 41 %. Not resolved at n = 100
+(minimum detectable ratio 1.22). `campaign.py` now runs this pair directly
+(`COMPARISONS` gained `post_impact vs post_endurance`; the ring baseline makes
+`post_impact vs baseline` meaningless). **Pass the nine run directories
+explicitly** — a glob sweeps in the aborted stubs and the duplicate-run guard
+then drops the whole time point.
+
+**2b. Ring baseline battery (`20260907-001922`) needs a decision.** σ = 357 µm
+is 50× every other battery; either the indicator was not engaged or the wrong
+run was transcribed (`20260907-001114` is the other 100-trial ring baseline).
+Until resolved, the ring's endurance comparison is not reportable; the middle
+and thumb carry it.
 
 **3. Pose mismatch between time points.** Every post-endurance target is exactly
 0.02 rad deeper than its baseline (the `--preload-rad` default applied on a fresh
@@ -161,9 +181,38 @@ the box was not done, so the crushing is inferred from the loaded-error trend an
 the centroid migration rather than measured directly. If the box still exists in
 its fixture, measuring it now would convert a caveat into a number.
 
-**7. Impact experiment not started.** `impact_test.py` and `SOP_impact.md` are
-written and dry-run tested; nothing has been run on hardware. `--capture-hz` must
+**7. Impact block done (7 Sep 2026), post-impact dial battery pending.**
+Ring finger, 60° release (manifests corrected from the 45° typed on the command
+line; originals kept as `*.orig`): 373 mJ, 2.80 m/s, 95 g effective mass. Two
+runs, `20260907-173702_impact` (30) and `20260907-175210_impact` (8), merged
+into `20260907-173702_impact_pooled`: **30 usable of 38** after `exclusions.yaml`
+(notes 0/1 = miss, peak < 5° = glancing, then the first 30 usable kept because the
+block was planned as N = 30; the 31st usable strike is set aside, not deleted). PIP deflected 6.3 ± 0.6° (max 7.5° of
+12.1° free travel) and returned in ~80 ms; peak current 262 mA mean / 318 max,
+never at the 600 mA clip; no hardware errors. Settled hold pose over the block:
+MCP +0.04 ± 0.07°, PIP +0.27 ± 0.21°, ABD +0.29 ± 0.45°. Condition: P = 800,
+D = 500 (the impact runner does not lower D as the other runners do), mode 5,
+600 mA. Figure: `python -m experiments.analysis.fig_impact_paper <pooled dir>`,
+panel (d) is a placeholder until the dial readings exist. Still to do:
+`repeatability --phase post_impact --digit ring --target-rad -0.230` and
+`--digit middle --target-rad -0.210`, then transcribe the needle from video.
+The original planning note follows. The striker is the
+285 g / 533 mm rigid stick swung about the hole at one end (`--striker rod`, the
+default, modelled as a uniform rod): 45° gives **218 mJ at 2.14 m/s with a 95 g
+effective mass**, 2.5× the original 100 g bob's energy. Two things the SOP now
+insists on: calibrate the stick (weigh after capping, measure the hole offset,
+balance it, time 20 swings against the predicted 1.196 s period), and mount the
+hand **palm-up, nose-down ≈ 32°** — in the hold pose the pad normal is 58° off
+the palm normal, so an upright hand is not struck squarely. `--capture-hz` must
 be set from `measure_read_rate.py` first — the default 500 is a placeholder.
+The struck finger is the **ring** (`--digit ring`, now the default); post-impact
+battery: ring plus middle as the unstruck control, at the post_endurance targets
+(−0.230 / −0.210). The hold pose is the operator's:
+`--teach` (torque off on the struck finger, pose by hand, ENTER) or `--hold-rad`;
+the runner prints and stores free travel, pad-facing tilt and lever arms for
+that pose, and `campaign.py` uses them. Tactile is off by default — the encoder
+deflection and current spike are the evidence; `--tactile` would add raw frames
+(`tac_*` columns and the npz).
 
 ---
 

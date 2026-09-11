@@ -13,9 +13,10 @@ trigger decision can be re-derived offline.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -210,10 +211,18 @@ class RingCapture:
 
         trigger_t = self.clock.monotonic()
         end = trigger_t + self.config.post_s
+        # Pace on a schedule: a fixed sleep after each read would add the read
+        # time (~2 ms on the real bus) to every period and halve the rate.
+        next_poll = trigger_t
         while self.clock.monotonic() < end:
             self.poll_once()
             if poll_interval_s:
-                self.clock.sleep(poll_interval_s)
+                next_poll += poll_interval_s
+                delay = next_poll - self.clock.monotonic()
+                if delay > 0:
+                    self.clock.sleep(delay)
+                else:
+                    next_poll = self.clock.monotonic()  # fell behind; do not try to catch up
         self._last_event_t = trigger_t
 
         t, pos, vel, cur, ok = self._ordered()
@@ -233,8 +242,136 @@ class RingCapture:
         )
 
 
-def write_event(event: ImpactEvent, out_dir: Path | str, metadata: Dict) -> Path:
-    """Save one event as .npz plus a human-readable .yaml sidecar."""
+#: Paxini full scale is 25 N per taxel. An unsigned Fz that wrapped from one LSB
+#: below zero decodes to 25.5 N, so anything above this can only be a wrap.
+TACTILE_WRAP_N = 25.2
+
+
+class TactileTrace:
+    """Raw tactile frames for one finger, time-stamped on the host clock.
+
+    The Paxini board streams at ~83-90 Hz while the impact capture polls the
+    motors several times faster, so :meth:`sample` is called on every motor
+    poll and keeps a frame only when the sensor's frame counter has advanced.
+    Frames sit in a bounded deque sized like the motor ring buffer;
+    :meth:`window` cuts the span around a trigger for the npz, and
+    :func:`tactile_window_summary` reduces it to the per-strike columns.
+
+    At 83 Hz a 10 ms contact transient is aliased, not measured. What the trace
+    can show is that contact happened where and when the video says it did, and
+    that the pad's baseline is the same before and after the strike.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self._t: Deque[float] = deque(maxlen=capacity)
+        self._seq: Deque[int] = deque(maxlen=capacity)
+        self._fz: Deque[np.ndarray] = deque(maxlen=capacity)
+        self.last_seq: Optional[int] = None
+        self.read_failures = 0
+
+    def reset(self) -> None:
+        self._t.clear()
+        self._seq.clear()
+        self._fz.clear()
+        self.last_seq = None
+
+    def sample(self, t: float, seq: int, fz: np.ndarray) -> bool:
+        """Store ``fz`` if ``seq`` advanced since the last stored frame."""
+
+        if self.last_seq is not None and int(seq) == self.last_seq:
+            return False
+        self.last_seq = int(seq)
+        self._t.append(float(t))
+        self._seq.append(int(seq))
+        self._fz.append(np.asarray(fz, dtype=np.float32).copy())
+        return True
+
+    def window(self, trigger_t: float, pre_s: float, post_s: float) -> Dict[str, np.ndarray]:
+        """Frames within ``[trigger_t - pre_s, trigger_t + post_s]``, absolute time."""
+
+        t = np.asarray(self._t, dtype=float)
+        if t.size == 0:
+            return {
+                "tac_t": np.zeros(0),
+                "tac_seq": np.zeros(0, dtype=np.int64),
+                "tac_fz_n": np.zeros((0, 0), dtype=np.float32),
+            }
+        keep = (t >= trigger_t - pre_s) & (t <= trigger_t + post_s)
+        fz = np.stack(list(self._fz))
+        return {
+            "tac_t": t[keep],
+            "tac_seq": np.asarray(self._seq, dtype=np.int64)[keep],
+            "tac_fz_n": fz[keep],
+        }
+
+
+def tactile_window_summary(
+    window: Dict[str, np.ndarray],
+    trigger_t: float,
+    *,
+    active_threshold_n: float = 0.2,
+    contact_threshold_n: float = 0.5,
+    pre_s: float = 0.5,
+    peak_s: float = 0.3,
+    settle_s: float = 1.5,
+    settle_window_s: float = 0.5,
+) -> Dict[str, float]:
+    """Reduce one strike's tactile window to the ``tac_*`` columns.
+
+    Summed Fz over the pad, with wrapped taxels (above :data:`TACTILE_WRAP_N`)
+    zeroed and counted rather than summed as 25.5 N spikes. ``tac_contact`` is 1
+    when the peak in the ``peak_s`` after the trigger rises at least
+    ``contact_threshold_n`` above the pre-strike mean; ``tac_shift_fz_n`` is the
+    settled post-strike mean minus the pre-strike mean, the baseline-integrity
+    check.
+    """
+
+    t = np.asarray(window.get("tac_t", np.zeros(0)), dtype=float)
+    fz = np.asarray(window.get("tac_fz_n", np.zeros((0, 0))), dtype=float)
+    nan = float("nan")
+    out: Dict[str, float] = {
+        "tac_frames": int(t.size), "tac_frame_hz": nan, "tac_pre_fz_n": nan,
+        "tac_peak_fz_n": nan, "tac_post_fz_n": nan, "tac_shift_fz_n": nan,
+        "tac_peak_taxels": 0, "tac_wrapped": 0, "tac_contact": 0,
+    }
+    if t.size == 0 or fz.ndim != 2 or fz.shape[0] != t.size:
+        return out
+    wrapped = fz > TACTILE_WRAP_N
+    corrected = np.where(wrapped, 0.0, np.clip(fz, 0.0, None))
+    fz_sum = corrected.sum(axis=1)
+    n_active = (corrected > active_threshold_n).sum(axis=1)
+    rel = t - trigger_t
+    out["tac_wrapped"] = int(wrapped.sum())
+    if t.size > 1 and t[-1] > t[0]:
+        out["tac_frame_hz"] = float((t.size - 1) / (t[-1] - t[0]))
+    pre = (rel < 0) & (rel >= -pre_s)
+    peak = (rel >= 0) & (rel <= peak_s)
+    post = (rel >= settle_s) & (rel < settle_s + settle_window_s)
+    if pre.any():
+        out["tac_pre_fz_n"] = float(fz_sum[pre].mean())
+    if peak.any():
+        out["tac_peak_fz_n"] = float(fz_sum[peak].max())
+        out["tac_peak_taxels"] = int(n_active[peak].max())
+    if post.any():
+        out["tac_post_fz_n"] = float(fz_sum[post].mean())
+    if pre.any() and post.any():
+        out["tac_shift_fz_n"] = out["tac_post_fz_n"] - out["tac_pre_fz_n"]
+    if pre.any() and peak.any():
+        out["tac_contact"] = int(out["tac_peak_fz_n"] - out["tac_pre_fz_n"] >= contact_threshold_n)
+    return out
+
+
+def write_event(
+    event: ImpactEvent,
+    out_dir: Path | str,
+    metadata: Dict,
+    extra_arrays: Optional[Dict[str, np.ndarray]] = None,
+) -> Path:
+    """Save one event as .npz plus a human-readable .yaml sidecar.
+
+    ``extra_arrays`` are stored alongside the motor channels -- the tactile
+    window from :class:`TactileTrace` goes in this way.
+    """
 
     import yaml
 
@@ -248,6 +385,7 @@ def write_event(event: ImpactEvent, out_dir: Path | str, metadata: Dict) -> Path
         cur_ma=event.cur_ma, read_ok=event.read_ok,
         motor_ids=np.asarray(event.motor_ids), hold_target_rad=event.hold_target_rad,
         trigger_t=event.trigger_t,
+        **(extra_arrays or {}),
     )
     payload = {
         "index": event.index,
@@ -270,8 +408,67 @@ def pendulum_energy(mass_kg: float, length_m: float, angle_deg: float) -> Dict[s
     drop = length_m * (1.0 - np.cos(theta))
     energy = mass_kg * 9.80665 * drop
     return {
+        "type": "bob",
         "energy_j": float(energy),
         "impact_speed_m_s": float(np.sqrt(2 * 9.80665 * drop)),
         "momentum_ns": float(mass_kg * np.sqrt(2 * 9.80665 * drop)),
         "drop_m": float(drop),
+    }
+
+
+def rod_pendulum_energy(
+    mass_kg: float,
+    length_m: float,
+    angle_deg: float,
+    *,
+    pivot_offset_m: float = 0.0,
+    tip_mass_kg: float = 0.0,
+) -> Dict[str, float]:
+    """Release energy and tip speed for a uniform rod swung about a hole near one end.
+
+    The rod pivots ``pivot_offset_m`` from one end and strikes with the other; an
+    optional point mass ``tip_mass_kg`` (a hemispherical striker cap) sits at the
+    striking end. The keys shared with :func:`pendulum_energy` keep their meaning
+    at the contact point: ``impact_speed_m_s`` is the tip speed and
+    ``momentum_ns`` is ``m_eff * v_tip`` with ``m_eff = I / r**2`` -- the mass
+    the finger actually collides with, one third of the rod mass for a uniform
+    rod struck at its end. ``drop_m`` is the centre-of-mass drop.
+
+    ``period_s`` is the small-angle free-swing period. It is the bench check on
+    the uniform-rod assumption: time 20 swings and compare.
+    """
+
+    g = 9.80665
+    m, length, a, m_tip = float(mass_kg), float(length_m), float(pivot_offset_m), float(tip_mass_kg)
+    if m <= 0 or length <= 0:
+        raise ValueError("Rod mass and length must be positive")
+    if not 0.0 <= a < length / 2.0:
+        raise ValueError("The pivot must lie between the end and the middle of the rod")
+    if m_tip < 0:
+        raise ValueError("tip_mass_kg cannot be negative")
+
+    radius = length - a                       # pivot to the striking tip
+    total = m + m_tip
+    # Uniform rod about a pivot a from one end: two cantilevered segments.
+    inertia = (m / length) * ((length - a) ** 3 + a**3) / 3.0 + m_tip * radius**2
+    com = (m * (length / 2.0 - a) + m_tip * radius) / total
+
+    theta = np.radians(angle_deg)
+    drop = com * (1.0 - np.cos(theta))
+    energy = total * g * drop
+    omega = np.sqrt(2.0 * energy / inertia)
+    v_tip = omega * radius
+    m_eff = inertia / radius**2
+    return {
+        "type": "uniform_rod",
+        "energy_j": float(energy),
+        "impact_speed_m_s": float(v_tip),
+        "momentum_ns": float(m_eff * v_tip),
+        "drop_m": float(drop),
+        "effective_mass_kg": float(m_eff),
+        "inertia_kgm2": float(inertia),
+        "com_m": float(com),
+        "strike_radius_m": float(radius),
+        "omega_rad_s": float(omega),
+        "period_s": float(2.0 * np.pi * np.sqrt(inertia / (total * g * com))),
     }

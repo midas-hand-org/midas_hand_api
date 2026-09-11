@@ -49,15 +49,32 @@ from experiments.common.metrics import repeatability_stats, variance_ratio_bound
 from experiments.common.telemetry import write_atomic_json
 
 PHASES = ("baseline", "post_endurance", "post_impact")
-#: Each stressor is compared against the same baseline, never against each other:
-#: post_impact carries the endurance wear too, so a post_impact/post_endurance
-#: difference would attribute shared wear to the impacts alone.
-COMPARISONS = (("post_endurance", "baseline"), ("post_impact", "baseline"))
+#: Three comparisons. post_endurance vs baseline is the endurance claim.
+#: post_impact vs post_endurance isolates the impact block: the endurance wear is
+#: in both sessions and cancels, and post_endurance was measured hours before
+#: the strikes. post_impact vs baseline is kept as the whole-campaign bound but
+#: mixes both stressors (and the ring baseline battery of 7 Sep is not usable).
+COMPARISONS = (
+    ("post_endurance", "baseline"),
+    ("post_impact", "post_endurance"),
+    ("post_impact", "baseline"),
+)
 FINGERS = ("thumb", "index", "middle", "ring")
 
-#: Fingertip moment arm, Table III. Used only to express joint-space drift as a
-#: fingertip displacement, which is the unit the impact claim is written in.
-FINGERTIP_ARM_MM = 53.0
+#: Fingertip displacement per radian of MCP or PIP rotation at the impact hold
+#: pose (73.7 and 72.2 mm/rad from the FK model). Used only to express
+#: joint-space drift as a fingertip displacement, which is the unit the impact
+#: claim is written in. 53 mm was the straight-finger PIP-to-tip distance and
+#: understated the displacement by 27%.
+FINGERTIP_ARM_MM = 73.0
+
+#: Arm of a force normal to the fingertip pad about the MCP (35.5 mm) and PIP
+#: (36.6 mm) in the impact hold pose, from the FK model. This is the arm the
+#: Table III bridge uses: breakaway torque -> force at the pad.
+TORQUE_ARM_MM = 36.0
+
+#: Single-joint backdrive torque, Table III.
+BREAKAWAY_TORQUE_NM = 0.02
 
 #: Event kinds that mean something had to be done about the run. WARN is
 #: deliberately excluded: it is the monitor noticing, not the run being touched.
@@ -932,8 +949,138 @@ def endurance_summary(run: Run) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
+#: Strike exclusion rule when a run directory carries no ``exclusions.yaml``.
+DEFAULT_IMPACT_EXCLUSIONS: Dict[str, Any] = {"reject_notes": [], "min_peak_deflection_deg": 0.0}
+
+#: Order of a finger's captured motors, from ``poses.FINGER_MOTORS``.
+FINGER_MOTOR_ROLES = ("PIP", "MCP", "ABD")
+
+
+def _note_matches(value: Any, reject: Sequence[str]) -> bool:
+    """True if an operator note marks the strike as unusable.
+
+    ``Run.table`` turns a note column into floats when any note parses, so the
+    note "0" arrives as 0.0 and a blank as NaN; numbers are compared as numbers
+    and words by substring (``"miss"`` matches ``"missed, hit the nail"``).
+    """
+
+    text = str(value).strip().lower()
+    if text in ("", "nan", "none"):
+        return False
+    try:
+        number: Optional[float] = float(text)
+    except ValueError:
+        number = None
+    for r in reject:
+        r = str(r).strip().lower()
+        if not r:
+            continue
+        try:
+            r_number: Optional[float] = float(r)
+        except ValueError:
+            r_number = None
+        if r_number is not None:
+            if number is not None and number == r_number:
+                return True
+        elif r in text:
+            return True
+    return False
+
+
+def usable_strike_mask(strikes: Dict[str, np.ndarray], rule: Dict[str, Any]) -> np.ndarray:
+    """Which rows of ``strikes.csv`` count: not a noted miss, not a glancing hit."""
+
+    n = len(next(iter(strikes.values()))) if strikes else 0
+    keep = np.ones(n, dtype=bool)
+    reject = [str(r) for r in (rule.get("reject_notes") or [])]
+    notes = _strings(strikes, "note")
+    if notes is not None and reject:
+        for i, v in enumerate(notes):
+            if _note_matches(v, reject):
+                keep[i] = False
+    min_peak = float(rule.get("min_peak_deflection_deg") or 0.0)
+    peak = _num(strikes, "peak_deflection_deg")
+    if peak is not None and min_peak > 0.0:
+        keep &= ~(peak < min_peak)
+    # A block planned as N strikes and topped up after misses: analyse the first
+    # N usable ones in order, so the count is the planned one and nothing is
+    # picked by value.
+    max_usable = int(rule.get("max_usable") or 0)
+    if max_usable > 0:
+        order = np.flatnonzero(keep)
+        keep[order[max_usable:]] = False
+    return keep
+
+
+def hold_pose_trend(
+    run: Run, *, keep: Optional[np.ndarray] = None, pre_s: float = 1.5, guard_s: float = 0.05
+) -> Optional[Dict[str, Any]]:
+    """Where the joint settles when re-commanded to the same hold pose, per strike.
+
+    The runner re-commands the hold pose before every strike, so the settled
+    position in the window before each trigger is the same target reached again
+    against a fixed software zero. A trend in it is the accumulating damage
+    indicator; the per-strike residual (after minus before) is only the
+    immediate settling offset and is erased by the next re-command.
+
+    Returns per-motor fits (slope x n with 95% CI, scatter, offset from target)
+    and the index of the worst motor, or None without enough windows.
+    """
+
+    try:
+        events = run.impact_events()
+    except Exception:
+        return None
+    if keep is not None and len(keep) == len(events):
+        events = [e for e, k in zip(events, keep) if k]
+    if len(events) < 3:
+        return None
+    before: List[np.ndarray] = []
+    motor_ids = target = None
+    for event in events:
+        t, pos = np.asarray(event.get("t")), np.asarray(event.get("pos_rad"))
+        if t.size == 0 or pos.ndim != 2:
+            return None
+        rel = t - float(event["trigger_t"])
+        pre = (rel < -guard_s) & (rel >= -guard_s - pre_s)
+        if not pre.any():
+            pre = rel < 0
+        if not pre.any():
+            return None
+        before.append(pos[pre].mean(axis=0))
+        motor_ids = event.get("motor_ids", motor_ids)
+        target = event.get("hold_target_rad", target)
+    matrix = np.asarray(before)
+    n, m = matrix.shape
+    idx = np.arange(1, n + 1, dtype=float)
+    sxx = float(np.sum((idx - idx.mean()) ** 2))
+    stats = _scipy_stats()
+    tcrit = float(stats.t.ppf(0.975, n - 2)) if stats is not None and n > 2 else 1.96
+    per_motor: List[Dict[str, Any]] = []
+    for j in range(m):
+        fit = linear_drift_per(idx, matrix[:, j], per=float(n))
+        sd = float(np.std(matrix[:, j], ddof=1))
+        per_motor.append({
+            "role": FINGER_MOTOR_ROLES[j] if j < len(FINGER_MOTOR_ROLES) else f"m{j}",
+            "motor_id": int(motor_ids[j]) if motor_ids is not None else j,
+            "drift_rad": fit["drift_per"] if fit else float("nan"),
+            "ci95_rad": fit["ci95_per"] if fit else float("nan"),
+            "sd_rad": sd,
+            "detectable_rad": float(tcrit * sd / np.sqrt(sxx) * n) if sxx > 0 else float("nan"),
+            "offset_from_target_rad": (
+                float(matrix[:, j].mean() - float(target[j])) if target is not None else float("nan")
+            ),
+            "first_last_rad": float(matrix[-3:, j].mean() - matrix[:3, j].mean()),
+        })
+    worst = max(
+        range(m),
+        key=lambda j: abs(per_motor[j]["drift_rad"]) if np.isfinite(per_motor[j]["drift_rad"]) else -1.0,
+    )
+    return {"n": n, "per_motor": per_motor, "worst": worst}
+
+
 def signed_residuals(
-    run: Run, *, settle_s: float = 1.5, window_s: float = 0.5
+    run: Run, *, settle_s: float = 1.5, window_s: float = 0.5, keep: Optional[np.ndarray] = None
 ) -> Tuple[Optional[np.ndarray], bool]:
     """Per-strike residual offset, keeping its sign, from the captured windows.
 
@@ -959,6 +1106,8 @@ def signed_residuals(
         # cost the whole campaign its report. The caller falls back to the
         # unsigned column and prints the caveat that goes with it.
         return None, False
+    if keep is not None and len(keep) == len(events):
+        events = [e for e, k in zip(events, keep) if k]
     if not events:
         return None, False
     out: List[float] = []
@@ -981,7 +1130,22 @@ def signed_residuals(
     return np.asarray(out), settled
 
 
-def impact_summary(run: Run, *, arm_mm: float = FINGERTIP_ARM_MM) -> Dict[str, Any]:
+def impact_summary(
+    run: Run, *, arm_mm: Optional[float] = None, exclusions: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Summarise one impact run.
+
+    Strikes are filtered first: the run's ``exclusions.yaml`` (``reject_notes``,
+    ``min_peak_deflection_deg``), overridden by ``exclusions`` from the command
+    line, removes noted misses and glancing hits. ``n_strikes`` is the usable
+    count every statistic is built on; ``n_completed`` is what the runner logged.
+
+    ``arm_mm`` converts joint drift to fingertip millimetres. When it is not
+    given, the run's own ``strike_geometry`` (written by ``impact_test.py`` for
+    the pose actually struck) is used, and :data:`FINGERTIP_ARM_MM` only as the
+    last resort. The same applies to the torque arm behind the Table III bridge.
+    """
+
     manifest, manifest_problem = read_manifest(run)
     end, end_problem = read_manifest(run, "run_end.yaml")
     try:
@@ -990,6 +1154,16 @@ def impact_summary(run: Run, *, arm_mm: float = FINGERTIP_ARM_MM) -> Dict[str, A
         strikes = {}
     pendulum = manifest.get("pendulum") or {}
     settings = manifest.get("settings") or {}
+    geometry = manifest.get("strike_geometry") or {}
+    if arm_mm is not None:
+        arm_source = "--moment-arm-mm"
+    elif geometry.get("fingertip_mm_per_rad"):
+        arm_mm = float(geometry["fingertip_mm_per_rad"])
+        arm_source = "manifest strike_geometry"
+    else:
+        arm_mm = FINGERTIP_ARM_MM
+        arm_source = "the 30/30 deg constant"
+    torque_arm_mm = float(geometry.get("torque_arm_mm") or TORQUE_ARM_MM)
     events, events_problem = read_events(run)
     out: Dict[str, Any] = {
         "path": str(run.path),
@@ -999,7 +1173,20 @@ def impact_summary(run: Run, *, arm_mm: float = FINGERTIP_ARM_MM) -> Dict[str, A
         "energy_j": pendulum.get("energy_j"),
         "impact_speed_m_s": pendulum.get("impact_speed_m_s"),
         "momentum_ns": pendulum.get("momentum_ns"),
+        # Present for the rod striker: the mass the finger actually collides
+        # with (one third of a uniform rod struck at its end).
+        "effective_mass_kg": pendulum.get("effective_mass_kg"),
+        "striker_type": pendulum.get("type"),
         "arm_mm": arm_mm,
+        "arm_source": arm_source,
+        "torque_arm_mm": torque_arm_mm,
+        "hold_pose_source": manifest.get("hold_pose_source"),
+        "hold_pose_rad": manifest.get("hold_pose_rad"),
+        "free_travel_deg": (
+            min(float(geometry["free_travel_pip_deg"]), float(geometry["free_travel_mcp_deg"]))
+            if geometry.get("free_travel_pip_deg") is not None
+            else None
+        ),
         # Every key the report reads unconditionally is set here, before any
         # early return: a run aborted before its first strike is the ordinary
         # partial case, and it used to leave "no_trigger_events" unset and take
@@ -1013,8 +1200,39 @@ def impact_summary(run: Run, *, arm_mm: float = FINGERTIP_ARM_MM) -> Dict[str, A
 
     index = _num(strikes, "strike")
     out["n_strikes"] = int(end.get("strikes_completed") or (index.size if index is not None else 0))
+    out["n_completed"] = out["n_strikes"]
     if index is None:
         out["missing"].append("strikes.csv (no per-strike rows)")
+        return out
+
+    # -- usable strikes ------------------------------------------------------
+    rule = dict(DEFAULT_IMPACT_EXCLUSIONS)
+    rule_path = run.path / "exclusions.yaml"
+    if rule_path.exists():
+        try:
+            loaded = yaml.safe_load(rule_path.read_text()) or {}
+            rule.update({k: v for k, v in loaded.items() if v is not None})
+        except Exception as exc:
+            out["missing"].append(f"exclusions.yaml unreadable ({exc})")
+    if exclusions:
+        rule.update({k: v for k, v in exclusions.items() if v is not None})
+    keep = usable_strike_mask(strikes, rule)
+    out["n_usable"] = int(keep.sum())
+    out["n_excluded"] = int((~keep).sum())
+    out["excluded_strikes"] = [int(v) for v in index[~keep]]
+    parts = []
+    if rule.get("reject_notes"):
+        parts.append("notes " + "/".join(str(r) for r in rule["reject_notes"]) + " = miss")
+    if float(rule.get("min_peak_deflection_deg") or 0.0) > 0.0:
+        parts.append(f"peak < {float(rule['min_peak_deflection_deg']):g} deg = glancing")
+    if int(rule.get("max_usable") or 0) > 0:
+        parts.append(f"first {int(rule['max_usable'])} usable kept")
+    out["exclusion_rule"] = "; ".join(parts) if parts else "none"
+    out["n_strikes"] = out["n_usable"]
+    strikes = {k: v[keep] for k, v in strikes.items()}
+    index = index[keep]
+    if index.size == 0:
+        out["missing"].append("no usable strikes after exclusions")
         return out
     if out["energy_j"] is None:
         out["energy_j"] = _nanmedian(_num(strikes, "energy_j"))
@@ -1042,10 +1260,13 @@ def impact_summary(run: Run, *, arm_mm: float = FINGERTIP_ARM_MM) -> Dict[str, A
         out["peak_current_max_ma"] = float(np.nanmax(current))
         if limit:
             # Saturation is the evidence, not a defect: at the goal-current
-            # limit the joint is torque-limited and can only give way.
-            at_limit = np.isclose(current, float(limit), rtol=0.01)
+            # limit the joint is torque-limited and can only give way. Present
+            # current sits a few mA either side of the clip, so a strike counts
+            # as saturated from 97% of the limit up.
+            at_limit = current >= 0.97 * float(limit)
             out["saturated_fraction"] = float(np.mean(at_limit))
             out["saturated"] = bool(out["saturated_fraction"] > 0.5)
+            out["peak_current_fraction"] = out["peak_current_max_ma"] / float(limit)
 
     recovery = _num(strikes, "recovery_s")
     out["recovery_mean_s"] = float(np.nanmean(recovery)) if recovery is not None else None
@@ -1061,8 +1282,46 @@ def impact_summary(run: Run, *, arm_mm: float = FINGERTIP_ARM_MM) -> Dict[str, A
         else 0
     )
 
-    # -- cumulative residual trend ---------------------------------------
-    signed, settled = signed_residuals(run)
+    # -- tactile: contact confirmed, baseline unchanged ---------------------
+    tac_peak = _num(strikes, "tac_peak_fz_n")
+    out["tactile_recorded"] = bool(tac_peak is not None and np.isfinite(tac_peak).any())
+    if out["tactile_recorded"]:
+        tac_pre = _num(strikes, "tac_pre_fz_n")
+        tac_shift = _num(strikes, "tac_shift_fz_n")
+        tac_contact = _num(strikes, "tac_contact")
+        tac_hz = _num(strikes, "tac_frame_hz")
+        tac_wrapped = _num(strikes, "tac_wrapped")
+        rise = tac_peak - tac_pre if tac_pre is not None else tac_peak
+        out["tactile_contact_strikes"] = (
+            int(np.nansum(tac_contact > 0)) if tac_contact is not None else None
+        )
+        out["tactile_rise_mean_n"] = float(np.nanmean(rise))
+        out["tactile_shift_mean_n"] = float(np.nanmean(tac_shift)) if tac_shift is not None else None
+        out["tactile_shift_max_n"] = (
+            float(np.nanmax(np.abs(tac_shift))) if tac_shift is not None else None
+        )
+        out["tactile_frame_hz"] = float(np.nanmedian(tac_hz)) if tac_hz is not None else None
+        out["tactile_wrapped"] = int(np.nansum(tac_wrapped)) if tac_wrapped is not None else 0
+
+    # -- stop margin: did the deflection approach the extension stop? --------
+    if out.get("deflection_max_deg") is not None and out.get("free_travel_deg") is not None:
+        out["stop_margin_deg"] = float(out["free_travel_deg"]) - float(out["deflection_max_deg"])
+
+    # -- settled hold pose across the run: the damage indicator ---------------
+    trend = hold_pose_trend(run, keep=keep)
+    if trend:
+        worst = trend["per_motor"][trend["worst"]]
+        out["hold_drift_joint"] = worst["role"]
+        out["hold_drift_rad"] = worst["drift_rad"]
+        out["hold_drift_ci95_rad"] = worst["ci95_rad"]
+        out["hold_drift_mm"] = worst["drift_rad"] * arm_mm
+        out["hold_drift_ci95_mm"] = worst["ci95_rad"] * arm_mm
+        out["hold_sd_rad"] = worst["sd_rad"]
+        out["hold_detectable_mm"] = worst["detectable_rad"] * arm_mm
+        out["hold_per_motor"] = trend["per_motor"]
+
+    # -- immediate post-strike settling offset (erased by the next re-command) --
+    signed, settled = signed_residuals(run, keep=keep)
     if signed is None:
         # impact_test.py now writes a signed column too, so the CSV fallback is
         # only unsigned for runs recorded before that. Prefer signed wherever it
@@ -1438,24 +1697,48 @@ def section_endurance(report: Report, campaign: Campaign) -> List[Dict[str, Any]
     return summaries
 
 
-def section_impact(report: Report, campaign: Campaign, arm_mm: float) -> List[Dict[str, Any]]:
+def section_impact(
+    report: Report,
+    campaign: Campaign,
+    arm_mm: Optional[float],
+    exclusions: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
     report.rule("4. IMPACT", "=")
     report.add()
     if not campaign.impact:
         report.add("  no impact runs in this campaign")
         report.add()
         return []
-    summaries = [impact_summary(run, arm_mm=arm_mm) for run in campaign.impact]
+    summaries = [impact_summary(run, arm_mm=arm_mm, exclusions=exclusions) for run in campaign.impact]
     for s in summaries:
         report.add(f"[{Path(s['path']).name}]{'   (SIMULATED)' if s['simulated'] else ''}")
         report.add(
-            f"  strikes               {s['n_strikes']} on the {s.get('digit') or '?'} digit"
+            f"  strikes               {s['n_strikes']} usable of {s.get('n_completed', s['n_strikes'])} "
+            f"on the {s.get('digit') or '?'} digit"
             + (f", {s['no_trigger_events']} no-trigger arm-outs" if s["no_trigger_events"] else "")
         )
+        if s.get("n_excluded"):
+            report.add(
+                f"      excluded {s['n_excluded']}: strikes "
+                f"{', '.join(str(i) for i in s['excluded_strikes'])} ({s.get('exclusion_rule')})"
+            )
+        if s.get("hold_pose_source"):
+            travel = s.get("free_travel_deg")
+            report.add(
+                f"  hold pose             {s['hold_pose_source']}"
+                + (f", {travel:.1f} deg of free travel to the extension stop" if travel is not None else "")
+                + f"; arms {s['torque_arm_mm']:.0f} mm (torque), {s['arm_mm']:.0f} mm/rad (fingertip)"
+                + f" from the {s['arm_source']}"
+            )
         report.add(
             f"  pendulum              E = {_fmt(s['energy_j'], '.1f', scale=1000)} mJ, "
             f"v = {_fmt(s['impact_speed_m_s'], '.2f')} m/s"
             + (f", theta = {s['angle_deg']:.0f} deg" if s.get("angle_deg") else "")
+            + (
+                f", m_eff = {s['effective_mass_kg'] * 1000:.0f} g ({s.get('striker_type') or 'rod'})"
+                if s.get("effective_mass_kg")
+                else ""
+            )
         )
         report.add(
             f"  peak deflection       mean {_fmt(s.get('deflection_mean_deg'), '.2f')} deg, "
@@ -1487,16 +1770,54 @@ def section_impact(report: Report, campaign: Campaign, arm_mm: float) -> List[Di
             f"  hardware errors       {NA if errors is None else errors}"
             f"   operator notes logged: {s.get('notes_logged', 0)}"
         )
+        if s.get("tactile_recorded"):
+            report.add(
+                f"  tactile               raw frames at {_fmt(s.get('tactile_frame_hz'), '.0f')} Hz; "
+                f"contact confirmed on {s.get('tactile_contact_strikes')}/{s['n_strikes']} strikes "
+                f"(summed Fz rose {_fmt(s.get('tactile_rise_mean_n'), '.2f')} N on average, aliased)"
+            )
+            report.add(
+                f"                        pad baseline after vs before: "
+                f"{_fmt(s.get('tactile_shift_mean_n'), '+.3f')} N mean, "
+                f"{_fmt(s.get('tactile_shift_max_n'), '.3f')} N worst; "
+                f"wrapped taxel samples {s.get('tactile_wrapped', 0)}"
+            )
+        else:
+            report.add("  tactile               not recorded")
+        if s.get("stop_margin_deg") is not None:
+            flag = "   ! within 1 deg of the extension stop" if s["stop_margin_deg"] < 1.0 else ""
+            report.add(
+                f"  stop margin           peak {s['deflection_max_deg']:.1f} deg of "
+                f"{s['free_travel_deg']:.1f} deg free travel -> {s['stop_margin_deg']:.1f} deg spare{flag}"
+            )
+        if "hold_drift_rad" in s:
+            report.add(
+                f"  settled hold pose     drift {_adaptive(s['hold_drift_rad'], 5, sign=True)} +/- "
+                f"{_adaptive(s['hold_drift_ci95_rad'], 5)} rad at the {s['hold_drift_joint']} over "
+                f"{s['n_strikes']} usable strikes"
+            )
+            report.add(
+                f"                        = {_adaptive(s['hold_drift_mm'], sign=True)} +/- "
+                f"{_adaptive(s['hold_drift_ci95_mm'])} mm at the fingertip; per-strike scatter "
+                f"{_adaptive(s['hold_sd_rad'] * 1000.0, 2)} mrad; detectable drift "
+                f"{_adaptive(s['hold_detectable_mm'], 3)} mm"
+            )
+            report.add(
+                "      This is the damage indicator: the hold is re-commanded before every"
+            )
+            report.add(
+                "      strike, so a trend here is the joint settling somewhere new."
+            )
         if "cumulative_drift_rad" in s:
             report.add(
-                f"  cumulative residual   {_adaptive(s['cumulative_drift_rad'], 5, sign=True)} "
+                f"  post-strike offset    {_adaptive(s['cumulative_drift_rad'], 5, sign=True)} "
                 f"+/- {_adaptive(s['cumulative_drift_ci95_rad'], 5)} rad "
                 f"over {s['n_strikes']} strikes"
             )
             report.add(
                 f"                        = {_adaptive(s['cumulative_drift_mm'], sign=True)} "
                 f"+/- {_adaptive(s['cumulative_drift_ci95_mm'])} mm "
-                f"at the {arm_mm:.0f} mm fingertip"
+                f"at the {s['arm_mm']:.0f} mm fingertip"
             )
             report.add(
                 f"  detectable drift      {_adaptive(s.get('detectable_drift_mm'))} mm "
@@ -1772,18 +2093,67 @@ def claim_sentences(
         out.append(("endurance", sentence))
 
     for s in impact:
-        if s.get("saturated"):
+        if s.get("deflection_mean_deg") is not None:
+            if s.get("saturated"):
+                current_clause = (
+                    f"while the actuator current sat at its {s['current_limit_ma']:.0f} mA "
+                    f"goal-current limit on {_pct(s['saturated_fraction'], '.0f')} of strikes: the "
+                    "joint is torque-limited during the event rather than rigidly resisting it"
+                )
+            elif s.get("current_limit_ma"):
+                current_clause = (
+                    f"and returned, with a peak actuator current of "
+                    f"{_fmt(s.get('peak_current_max_ma'), '.0f')} mA "
+                    f"({_pct(s.get('peak_current_fraction'), '.0f')} of the "
+                    f"{s['current_limit_ma']:.0f} mA goal-current limit)"
+                )
+            else:
+                current_clause = (
+                    f"and returned, with a peak actuator current of "
+                    f"{_fmt(s.get('peak_current_max_ma'), '.0f')} mA"
+                )
+            # Table III bridge, at the arm a pad-normal force has in the hold pose
+            # actually struck (from the manifest), else the 30/30 deg constant.
+            torque_arm_mm = float(s.get("torque_arm_mm") or TORQUE_ARM_MM)
+            breakaway_n = BREAKAWAY_TORQUE_NM / (torque_arm_mm / 1000.0)
+            if s.get("momentum_ns"):
+                # Half-sine contact of 10 ms with no rebound: the low end of the
+                # SOP_impact section 2 estimate.
+                peak_force_n = (np.pi / 2.0) * float(s["momentum_ns"]) / 0.010
+                strike_clause = (
+                    f"while a {_fmt(s['energy_j'], '.2f')} J strike peaks at roughly "
+                    f"{peak_force_n * torque_arm_mm / 1000.0:.1f} N.m (half-sine, 10 ms, no rebound)"
+                )
+            else:
+                strike_clause = f"while a {_fmt(s['energy_j'], '.2f')} J strike peaks at over 1 N.m"
             out.append((
                 "yield",
                 f"During each strike the joint deflected by {_fmt(s.get('deflection_mean_deg'), '.1f')} deg "
-                f"on average (maximum {_fmt(s.get('deflection_max_deg'), '.1f')} deg) while the "
-                f"actuator current sat at its {s['current_limit_ma']:.0f} mA goal-current limit on "
-                f"{_pct(s['saturated_fraction'], '.0f')} of strikes: the joint is torque-limited "
-                "during the event rather than rigidly resisting it. At the 53 mm fingertip moment "
-                "arm the 0.02 N.m breakaway torque is only 0.38 N, while the strike delivers of "
-                "order 1 N.m, so the joint cannot do anything but give way.",
+                f"on average (maximum {_fmt(s.get('deflection_max_deg'), '.1f')} deg) {current_clause}. "
+                f"A force normal to the fingertip pad acts on a {torque_arm_mm:.0f} mm arm about the MCP "
+                f"and PIP in the hold pose, so the {BREAKAWAY_TORQUE_NM:.2f} N.m breakaway torque is only "
+                f"{breakaway_n:.2f} N at the pad, {strike_clause}: roughly two orders of magnitude more, "
+                "so the joint cannot do anything but give way.",
             ))
-        if "cumulative_drift_rad" in s:
+        if "hold_drift_rad" in s:
+            scatter = ""
+            if s.get("sigma_r_rad") is not None and np.isfinite(s.get("sigma_r_rad", float("nan"))):
+                scatter = (
+                    f" The immediate post-strike settling offset scattered with sigma = "
+                    f"{_adaptive(s['sigma_r_rad'] * 1000.0, 2)} mrad per strike and is erased when "
+                    "the hold is re-commanded."
+                )
+            out.append((
+                "no damage",
+                f"Over {s['n_strikes']} usable impacts at {_fmt(s['energy_j'], '.3f')} J the settled "
+                "hold pose, re-commanded before every strike, drifted by "
+                f"{_adaptive(s['hold_drift_rad'], sign=True)} +/- {_adaptive(s['hold_drift_ci95_rad'])} rad "
+                f"at the {s['hold_drift_joint']} (fitted slope x N, 95% CI), i.e. below "
+                f"{_adaptive(abs(s['hold_drift_mm']) + s['hold_drift_ci95_mm'], 2)} mm at the fingertip; "
+                f"the experiment resolves a drift of {_adaptive(s.get('hold_detectable_mm'), 3)} mm."
+                + scatter,
+            ))
+        elif "cumulative_drift_rad" in s:
             out.append((
                 "cumulative offset",
                 f"Cumulative joint offset over {s['n_strikes']} impacts at "
@@ -1795,13 +2165,28 @@ def claim_sentences(
                 f" mm at the fingertip; the experiment resolves a cumulative drift of "
                 f"{_adaptive(s.get('detectable_drift_mm'), 3)} mm.",
             ))
-        out.append((
-            "tactile honesty",
-            "The tactile sensor's 83.3 Hz frame rate cannot resolve the impact transient; tactile "
-            "data are used only to confirm contact and to check sensor baseline integrity before "
-            "and after each strike. Impact energy is determined geometrically from the pendulum "
-            "and cross-checked against high-speed video.",
-        ))
+        if s.get("tactile_recorded"):
+            out.append((
+                "tactile honesty",
+                "The tactile sensor's 83.3 Hz frame rate cannot resolve the impact transient; tactile "
+                "data are used only to confirm contact and to check sensor baseline integrity before "
+                "and after each strike. Impact energy is determined geometrically from the pendulum "
+                "and cross-checked against high-speed video."
+                f" Raw frames at {_fmt(s.get('tactile_frame_hz'), '.0f')} Hz confirmed contact on "
+                f"{s.get('tactile_contact_strikes')} of {s['n_strikes']} strikes, and the pad's summed "
+                f"normal force differed by {_fmt(s.get('tactile_shift_mean_n'), '+.3f')} N on average "
+                f"({_fmt(s.get('tactile_shift_max_n'), '.3f')} N at worst) between the 0.5 s before "
+                "each strike and the settled window after it.",
+            ))
+        else:
+            out.append((
+                "tactile honesty",
+                "Tactile data were not recorded during the impact test: the sensor's 83.3 Hz frame "
+                "rate cannot resolve a 10 ms transient, so the joint response was characterised from "
+                "the actuator encoders and current alone, with contact confirmed on high-speed video. "
+                "Impact energy is determined geometrically from the pendulum and cross-checked "
+                "against the video.",
+            ))
     return out
 
 
@@ -1882,9 +2267,14 @@ def latex_blocks(
     lines.append("% ---- impact summary ------------------------------------------------")
     for s in impact:
         rows = [
-            ("Strikes", f"{s['n_strikes']}"),
+            ("Strikes (usable / completed)", f"{s['n_strikes']} / {s.get('n_completed', s['n_strikes'])}"),
             ("Energy (mJ)", _fmt(s["energy_j"], ".1f", scale=1000.0)),
             ("Impact speed (m/s)", _fmt(s["impact_speed_m_s"], ".2f")),
+            *(
+                [("Effective striker mass (g)", _fmt(s["effective_mass_kg"], ".0f", scale=1000.0))]
+                if s.get("effective_mass_kg")
+                else []
+            ),
             ("Peak deflection, mean (deg)", _fmt(s.get("deflection_mean_deg"), ".2f")),
             ("Peak deflection, max (deg)", _fmt(s.get("deflection_max_deg"), ".2f")),
             (
@@ -1898,13 +2288,32 @@ def latex_blocks(
             ),
             ("Mean recovery (s)", _fmt(s.get("recovery_mean_s"), ".3f")),
             (
-                "Cumulative residual (mm)",
+                "Settled hold-pose drift (mm)",
+                f"${_adaptive(s['hold_drift_mm'], sign=True)} \\pm {_adaptive(s['hold_drift_ci95_mm'])}$"
+                if "hold_drift_mm" in s
+                else "--",
+            ),
+            ("Detectable hold-pose drift (mm)", _adaptive(s.get("hold_detectable_mm"))),
+            (
+                "Post-strike settling offset, cumulative (mm)",
                 f"${_adaptive(s['cumulative_drift_mm'], sign=True)} \\pm "
                 f"{_adaptive(s['cumulative_drift_ci95_mm'])}$"
                 if "cumulative_drift_mm" in s
                 else "--",
             ),
-            ("Detectable drift (mm)", _adaptive(s.get("detectable_drift_mm"))),
+            ("Detectable settling drift (mm)", _adaptive(s.get("detectable_drift_mm"))),
+            *(
+                [
+                    ("Tactile contact confirmed", f"{s.get('tactile_contact_strikes')}/{s['n_strikes']}"),
+                    (
+                        "Tactile baseline shift, mean / worst (N)",
+                        f"{_fmt(s.get('tactile_shift_mean_n'), '+.3f')} / "
+                        f"{_fmt(s.get('tactile_shift_max_n'), '.3f')}",
+                    ),
+                ]
+                if s.get("tactile_recorded")
+                else []
+            ),
         ]
         for name, value in rows:
             lines.append(f"{_tex(name)} & {value} \\\\")
@@ -1937,7 +2346,11 @@ def _wrap(text: str, width: int) -> List[str]:
 
 
 def build_report(
-    campaign: Campaign, *, alpha: float = 0.05, arm_mm: float = FINGERTIP_ARM_MM
+    campaign: Campaign,
+    *,
+    alpha: float = 0.05,
+    arm_mm: Optional[float] = None,
+    impact_exclusions: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Report, Dict[str, Any], List[Tuple[str, str]]]:
     report = Report()
     report.rule("MIDAS RELIABILITY CAMPAIGN", "=")
@@ -1966,7 +2379,7 @@ def build_report(
     sigma = section_repeatability(report, campaign, alpha)
     backlash = section_backlash(report, campaign)
     endurance = section_endurance(report, campaign)
-    impact = section_impact(report, campaign, arm_mm)
+    impact = section_impact(report, campaign, arm_mm, exclusions=impact_exclusions)
     sentences = claim_sentences(
         campaign, sigma, backlash, endurance, impact, arm_mm=arm_mm
     )
@@ -2042,8 +2455,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--alpha", type=float, default=0.05,
                         help="Two-sided significance level, and 1-alpha for the "
                              "one-sided sigma-ratio bound.")
-    parser.add_argument("--moment-arm-mm", type=float, default=FINGERTIP_ARM_MM,
-                        help="Fingertip moment arm used to express joint drift in mm.")
+    parser.add_argument("--moment-arm-mm", type=float, default=None,
+                        help="Fingertip displacement per joint radian, for expressing drift in mm. "
+                             "Default: each impact run's own strike_geometry from its manifest, "
+                             f"else {FINGERTIP_ARM_MM:.0f} mm/rad (the 30/30 deg hold pose).")
+    parser.add_argument("--impact-reject-notes", default=None,
+                        help="Comma-separated operator notes that mark a missed or double strike, "
+                             "e.g. '0,1,miss'. Overrides the run's exclusions.yaml.")
+    parser.add_argument("--impact-min-peak-deg", type=float, default=None,
+                        help="Exclude strikes whose peak deflection is below this (glancing contact). "
+                             "Overrides the run's exclusions.yaml.")
     args = parser.parse_args(argv)
     # Out-of-range values do not fail loudly downstream, they quietly produce a
     # NaN bound or a sign-flipped millimetre; and an alpha other than 0.05 is a
@@ -2051,7 +2472,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # value being rejected.
     if not 0.0 < args.alpha < 1.0:
         parser.error("--alpha must be strictly between 0 and 1")
-    if not args.moment_arm_mm > 0.0:
+    if args.moment_arm_mm is not None and not args.moment_arm_mm > 0.0:
         parser.error("--moment-arm-mm must be positive (it is a lever length)")
 
     campaign = discover([Path(p) for p in args.run_dirs])
@@ -2065,8 +2486,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  ! not a recognised run directory: {path}", file=sys.stderr)
         parser.error("no recognisable run directories among the arguments")
 
+    impact_exclusions = {
+        "reject_notes": (
+            [v.strip() for v in args.impact_reject_notes.split(",") if v.strip()]
+            if args.impact_reject_notes
+            else None
+        ),
+        "min_peak_deflection_deg": args.impact_min_peak_deg,
+    }
     report, payload, sentences = build_report(
-        campaign, alpha=args.alpha, arm_mm=args.moment_arm_mm
+        campaign, alpha=args.alpha, arm_mm=args.moment_arm_mm, impact_exclusions=impact_exclusions
     )
     text = str(report)
     tex = (

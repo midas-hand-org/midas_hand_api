@@ -97,6 +97,87 @@ def impact_hold_pose(digit: str = "index") -> np.ndarray:
     return target
 
 
+def strike_geometry(target_rad: Sequence[float], digit: str = "index") -> Dict[str, float]:
+    """Where a pendulum strike lands on this pose, from the FK model.
+
+    Everything the impact SOP needs to align the rig and read the result, for
+    the pose actually used rather than a coded default:
+
+    * ``free_travel_pip_deg`` / ``free_travel_mcp_deg`` -- rotation left toward
+      the extension hard stop. A strike into the stop characterises the stop, not
+      the compliance; the SOP wants at least 20 deg.
+    * ``pad_normal_deg_from_palm`` and ``pad_normal_toward`` -- where the
+      fingertip pad faces. With the coupled DIP the pad turns well away from the
+      palm normal, so the hand has to be tilted for a horizontal swing to hit it
+      squarely. ``tilt_palm_up_deg`` is that tilt for a palm-up mount: positive
+      is nose-down with the fingers toward the striker, negative nose-up with
+      the striker coming from the wrist side.
+    * ``torque_arm_mcp_mm`` / ``torque_arm_pip_mm`` -- lever arm of a force
+      normal to the pad about each joint: breakaway torque -> force at the pad.
+    * ``fingertip_mm_per_rad_mcp`` / ``_pip`` -- fingertip displacement per
+      radian of joint rotation, for expressing residual joint drift in mm.
+    """
+
+    import numpy as np
+
+    from midas_hand_api import fk
+
+    if digit not in FINGER_MOTORS:
+        raise KeyError(f"strike_geometry is for a finger, got {digit!r}")
+    model = fk.hand_model()
+    target = np.asarray(target_rad, dtype=float)
+    q = fk.motor_to_urdf_q(target)
+    link, offset = fk.FINGERTIP_FRAME[digit]
+
+    def contact_point(qq):
+        pose = model.link_pose(link, qq, base=fk.PALM_LINK)
+        return pose[:3, 3] + pose[:3, :3] @ offset
+
+    def joint_frame(name):
+        joint = model.joints[name]
+        child = model.link_pose(joint.child, q, base=fk.PALM_LINK)
+        return joint, child[:3, 3], child[:3, :3] @ joint.axis
+
+    contact = contact_point(q)
+    _dip, dip_origin, dip_axis = joint_frame(f"{digit}_dip_joint")
+    phalanx = contact - dip_origin
+    phalanx /= np.linalg.norm(phalanx)
+    normal = np.cross(dip_axis, phalanx)
+    normal /= np.linalg.norm(normal)
+    palm_normal = np.array([0.0, 0.0, -1.0])  # palmar side of the palm frame
+    if np.dot(normal, palm_normal) < 0:
+        normal = -normal
+    pad_angle = float(np.degrees(np.arccos(np.clip(np.dot(normal, palm_normal), -1.0, 1.0))))
+    toward = "fingertips" if normal[1] >= 0 else "wrist"
+    # Palm-up mount: the palm normal points up, the pad normal sits pad_angle
+    # from vertical. Tilting by (90 - pad_angle) brings it horizontal.
+    tilt = 90.0 - pad_angle if toward == "fingertips" else -(90.0 - pad_angle)
+
+    out: Dict[str, float] = {
+        "pad_normal_deg_from_palm": pad_angle,
+        "pad_normal_toward": toward,
+        "tilt_palm_up_deg": float(tilt),
+        "contact_palm_mm": [float(v * 1000.0) for v in contact],
+    }
+    force = -normal  # the striker pushes into the pad
+    for short, name in (("mcp", f"{digit}_mcp_pitch_joint"), ("pip", f"{digit}_pip_joint")):
+        joint, origin, axis = joint_frame(name)
+        torque_per_n = float(np.dot(np.cross(contact - origin, force), axis))
+        out[f"torque_arm_{short}_mm"] = abs(torque_per_n) * 1000.0
+        value = float(q[name])
+        upper = joint.upper if joint.upper is not None else float("inf")
+        out[f"free_travel_{short}_deg"] = float(np.degrees(upper - value))
+    pip_motor, mcp_motor = FINGER_MOTORS[digit][0], FINGER_MOTORS[digit][1]
+    for short, motor in (("mcp", mcp_motor), ("pip", pip_motor)):
+        nudged = target.copy()
+        nudged[motor] += 0.01
+        moved = contact_point(fk.motor_to_urdf_q(nudged))
+        out[f"fingertip_mm_per_rad_{short}"] = float(np.linalg.norm(moved - contact) / 0.01 * 1000.0)
+    out["torque_arm_mm"] = 0.5 * (out["torque_arm_mcp_mm"] + out["torque_arm_pip_mm"])
+    out["fingertip_mm_per_rad"] = 0.5 * (out["fingertip_mm_per_rad_mcp"] + out["fingertip_mm_per_rad_pip"])
+    return out
+
+
 def check_within_mechanical_limits(
     target_rad: Sequence[float], label: str = "pose"
 ) -> list:

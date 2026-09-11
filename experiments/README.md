@@ -47,14 +47,24 @@ sha256sum ~/.midas_hand/config.yaml   # must match the baseline hash
 python -m experiments.repeatability --phase post_endurance --digit index
 python -m experiments.repeatability --phase post_endurance --digit thumb
 
-# 5. impact -- size the capture rate first, it is not guessable
-python -m experiments.bench.measure_read_rate --samples 2000
-python -m experiments.impact_test --strikes 30 --angle-deg 45 --capture-hz <measured>
+# 5. impact -- size the capture rate first, it is not guessable.
+#    Striker: the 285 g / 533 mm stick on a bolt through its end hole (default
+#    --striker rod). Calibrate it per SOP_impact section 1, and mount the hand
+#    palm-up, nose-down ~32 deg, or the pad is not struck squarely (section 3).
+python -m experiments.bench.measure_read_rate --set-return-delay-us 0 --samples 2000
+python -m experiments.impact_test --digit ring --teach --strikes 3 --angle-deg 20 --capture-hz 450 \
+    --pivot-offset-m <hole centre to end> --tip-mass-kg <cap>        # warm-up, own run dir
+python -m experiments.impact_test --digit ring --hold-rad <PIP> <MCP> <ABD> --strikes 30 --angle-deg 45 \
+    --capture-hz 450 --pivot-offset-m <hole centre to end> --tip-mass-kg <cap>
+#    --teach poses the struck finger by hand (torque off on that finger only);
+#    the block repeats the printed pose with --hold-rad. Tactile is off by
+#    default (encoders + current are the evidence); --tactile adds raw frames.
 
-# 6. post-impact
+# 6. post-impact: the struck digit plus one unstruck control, at the
+#    post_endurance targets so the pose matches the pre-impact reference
 sha256sum ~/.midas_hand/config.yaml   # must still match
-python -m experiments.repeatability --phase post_impact --digit index
-python -m experiments.repeatability --phase post_impact --digit thumb
+python -m experiments.repeatability --phase post_impact --digit ring   --target-rad -0.230   # struck
+python -m experiments.repeatability --phase post_impact --digit middle --target-rad -0.210   # control
 
 # 7. the paper's numbers, tables and figures
 python -m experiments.analysis.campaign ~/midas_experiments/* --out figures/ --latex

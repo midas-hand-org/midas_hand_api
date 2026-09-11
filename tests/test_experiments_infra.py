@@ -6,8 +6,11 @@ import pytest
 from experiments.common.capture import (
     CaptureConfig,
     RingCapture,
+    TactileTrace,
     TriggerConfig,
     pendulum_energy,
+    rod_pendulum_energy,
+    tactile_window_summary,
 )
 from experiments.common.clock import SimClock
 from experiments.common.metrics import (
@@ -325,6 +328,227 @@ def test_pendulum_energy_rises_with_release_angle() -> None:
     energies = [pendulum_energy(0.1, 0.3, a)["energy_j"] for a in (20, 30, 45, 60)]
 
     assert energies == sorted(energies)
+
+
+def test_rod_pendulum_matches_the_stick_working_point() -> None:
+    """The 285 g, 21 in stick swung about its end: SOP_impact section 2."""
+    e = rod_pendulum_energy(0.285, 0.5334, 45.0)
+
+    assert e["type"] == "uniform_rod"
+    assert e["energy_j"] == pytest.approx(0.2183, abs=2e-4)
+    assert e["impact_speed_m_s"] == pytest.approx(2.144, abs=2e-3)
+    # A uniform rod struck at its tip collides like one third of its mass.
+    assert e["effective_mass_kg"] == pytest.approx(0.285 / 3.0, rel=1e-9)
+    assert e["momentum_ns"] == pytest.approx(e["effective_mass_kg"] * e["impact_speed_m_s"])
+    # The bench check: 20 free swings should average this.
+    assert e["period_s"] == pytest.approx(1.196, abs=2e-3)
+    # Energy bookkeeping: total KE equals the effective-mass KE at the tip.
+    assert 0.5 * e["inertia_kgm2"] * e["omega_rad_s"] ** 2 == pytest.approx(e["energy_j"])
+
+
+def test_rod_pendulum_rises_with_angle_and_falls_with_pivot_offset() -> None:
+    energies = [rod_pendulum_energy(0.285, 0.5334, a)["energy_j"] for a in (20, 30, 45, 60)]
+
+    assert energies == sorted(energies)
+    offset = rod_pendulum_energy(0.285, 0.5334, 45.0, pivot_offset_m=0.015)
+    assert offset["energy_j"] < energies[2]
+    assert offset["strike_radius_m"] == pytest.approx(0.5334 - 0.015)
+
+
+def test_rod_pendulum_tip_cap_adds_energy_and_effective_mass() -> None:
+    bare = rod_pendulum_energy(0.285, 0.5334, 45.0)
+    capped = rod_pendulum_energy(0.285, 0.5334, 45.0, tip_mass_kg=0.015)
+
+    assert capped["energy_j"] > bare["energy_j"]
+    assert capped["effective_mass_kg"] == pytest.approx(bare["effective_mass_kg"] + 0.015)
+
+
+def test_rod_pendulum_rejects_a_pivot_past_the_middle() -> None:
+    with pytest.raises(ValueError):
+        rod_pendulum_energy(0.285, 0.5334, 45.0, pivot_offset_m=0.30)
+
+
+def test_tactile_trace_keeps_only_new_frames_and_cuts_the_window() -> None:
+    trace = TactileTrace(capacity=64)
+    stored = [trace.sample(t=i * 0.01, seq=i // 3, fz=np.full(4, i)) for i in range(12)]
+
+    # Sequence advances every third poll, so every third sample is kept.
+    assert stored == [True, False, False] * 4
+    window = trace.window(trigger_t=0.05, pre_s=0.03, post_s=0.02)
+    assert window["tac_t"].tolist() == pytest.approx([0.03, 0.06])
+    assert window["tac_seq"].tolist() == [1, 2]
+    assert window["tac_fz_n"].shape == (2, 4)
+
+
+def test_tactile_window_summary_confirms_contact_and_baseline() -> None:
+    hz = 90.0
+    t = np.arange(-2.0, 2.0, 1.0 / hz)
+    fz = np.zeros((t.size, 52))
+    fz[:, :5] = 0.05                               # resting offset on five taxels
+    contact = (t >= 0.0) & (t <= 0.03)             # a 30 ms touch on ten taxels
+    fz[np.ix_(contact, np.arange(10, 20))] += 3.0
+    fz[5, 30] = 25.5                               # one wrapped taxel in the pre window
+    summary = tactile_window_summary({"tac_t": t, "tac_fz_n": fz}, trigger_t=0.0)
+
+    assert summary["tac_frames"] == t.size
+    assert summary["tac_frame_hz"] == pytest.approx(hz, rel=1e-3)
+    assert summary["tac_pre_fz_n"] == pytest.approx(0.25, abs=1e-6)
+    assert summary["tac_peak_fz_n"] == pytest.approx(30.25, abs=1e-6)
+    assert summary["tac_peak_taxels"] == 10
+    assert summary["tac_post_fz_n"] == pytest.approx(0.25, abs=1e-6)
+    assert summary["tac_shift_fz_n"] == pytest.approx(0.0, abs=1e-6)
+    assert summary["tac_contact"] == 1
+    assert summary["tac_wrapped"] == 1               # counted, not summed as 25.5 N
+
+
+def test_tactile_window_summary_handles_an_empty_window() -> None:
+    summary = tactile_window_summary({"tac_t": np.zeros(0), "tac_fz_n": np.zeros((0, 0))}, trigger_t=0.0)
+
+    assert summary["tac_frames"] == 0
+    assert summary["tac_contact"] == 0
+    assert np.isnan(summary["tac_peak_fz_n"])
+
+
+def test_strike_geometry_of_the_default_hold_pose() -> None:
+    """The numbers SOP_impact sections 2 and 3 quote for the 30/30 deg pose."""
+    from experiments.common import poses as p
+
+    g = p.strike_geometry(p.impact_hold_pose("index"), "index")
+
+    assert g["free_travel_pip_deg"] == pytest.approx(29.8, abs=0.1)
+    assert g["free_travel_mcp_deg"] == pytest.approx(29.8, abs=0.1)
+    assert g["pad_normal_deg_from_palm"] == pytest.approx(58.4, abs=0.2)
+    assert g["pad_normal_toward"] == "fingertips"
+    assert g["tilt_palm_up_deg"] == pytest.approx(31.6, abs=0.2)
+    assert g["torque_arm_mcp_mm"] == pytest.approx(35.5, abs=0.2)
+    assert g["torque_arm_pip_mm"] == pytest.approx(36.6, abs=0.2)
+    assert g["fingertip_mm_per_rad_mcp"] == pytest.approx(73.7, abs=0.2)
+    assert g["fingertip_mm_per_rad_pip"] == pytest.approx(72.2, abs=0.2)
+
+
+def test_strike_geometry_free_travel_shrinks_toward_the_stop() -> None:
+    from experiments.common import poses as p
+
+    shallow = p.impact_hold_pose("index")
+    shallow[4] = -0.20  # PIP only 11.5 deg from the extension stop
+    g = p.strike_geometry(shallow, "index")
+
+    assert g["free_travel_pip_deg"] == pytest.approx(11.5, abs=0.1)
+    assert g["free_travel_mcp_deg"] == pytest.approx(29.8, abs=0.1)
+
+
+# --- impact analysis ------------------------------------------------------
+
+
+def _write_impact_run(root, rows, creep_rad_per_strike=0.001):
+    """A synthetic impact run: strikes.csv, manifest, exclusions and npz windows."""
+    import yaml
+
+    run = root / "20260907-000000_impact"
+    (run / "impact_events").mkdir(parents=True)
+    (run / "run.yaml").write_text(yaml.safe_dump({
+        "experiment": "impact",
+        "settings": {"digit": "ring", "angle_deg": 45.0},
+        "pendulum": {"energy_j": 0.218, "impact_speed_m_s": 2.14, "momentum_ns": 0.204},
+        "config": {"goal_current_limit": 600},
+        "strike_geometry": {"fingertip_mm_per_rad": 80.0, "torque_arm_mm": 40.0,
+                            "free_travel_pip_deg": 12.0, "free_travel_mcp_deg": 40.0},
+        "hold_pose_source": "given", "hold_pose_rad": [0.0] * 13,
+    }))
+    (run / "run_end.yaml").write_text(yaml.safe_dump({"strikes_completed": len(rows)}))
+    (run / "exclusions.yaml").write_text(yaml.safe_dump({"reject_notes": ["0", "1"], "min_peak_deflection_deg": 5.0}))
+    cols = ["strike", "peak_deflection_deg", "peak_current_ma", "residual_signed_rad",
+            "residual_max_rad", "recovery_s", "hw_err_max", "note"]
+    with (run / "strikes.csv").open("w") as fh:
+        fh.write(",".join(cols) + "\n")
+        for r in rows:
+            fh.write(",".join(str(v) for v in r) + "\n")
+    t = np.linspace(-2.0, 2.0, 400)
+    for k in range(1, len(rows) + 1):
+        pos = np.zeros((t.size, 3))
+        pos[:, 0] = -0.2 + creep_rad_per_strike * k          # the PIP settles a little further each strike
+        pos[(t >= 0) & (t < 0.05), 0] += 0.1                  # the strike itself
+        np.savez(run / "impact_events" / f"strike_{k:04d}.npz", t=t + 1000.0, pos_rad=pos,
+                 vel_rad_s=np.zeros_like(pos), cur_ma=np.zeros_like(pos), read_ok=np.ones(t.size),
+                 motor_ids=np.array([10, 11, 12]), hold_target_rad=np.array([-0.2, 0.0, 0.0]),
+                 trigger_t=1000.0)
+    return run
+
+
+def test_impact_summary_excludes_misses_and_trends_the_settled_hold_pose(tmp_path) -> None:
+    from experiments.analysis.campaign import impact_summary
+    from experiments.analysis.load import Run
+
+    rows = [
+        (1, 6.0, 250, 0.001, 0.001, 0.08, 0, ""),
+        (2, 6.2, 260, -0.001, 0.001, 0.08, 0, ""),
+        (3, 2.0, 100, 0.0, 0.0, 0.05, 0, "1"),      # noted miss, also glancing
+        (4, 6.1, 255, 0.002, 0.002, 0.08, 0, ""),
+        (5, 3.0, 120, 0.0, 0.0, 0.05, 0, ""),       # glancing only
+        (6, 6.3, 258, -0.002, 0.002, 0.08, 0, "0"),  # noted miss with a full deflection
+    ]
+    run = _write_impact_run(tmp_path, rows)
+
+    s = impact_summary(Run(run))
+
+    assert s["n_completed"] == 6
+    assert s["n_strikes"] == 3 and s["n_usable"] == 3
+    assert s["excluded_strikes"] == [3, 5, 6]
+    assert "notes 0/1 = miss" in s["exclusion_rule"] and "peak < 5 deg" in s["exclusion_rule"]
+    assert s["deflection_mean_deg"] == pytest.approx((6.0 + 6.2 + 6.1) / 3, abs=1e-6)
+    assert s["deflection_max_deg"] == pytest.approx(6.2)
+    assert s["arm_mm"] == 80.0 and s["torque_arm_mm"] == 40.0
+    assert s["stop_margin_deg"] == pytest.approx(12.0 - 6.2, abs=1e-6)
+    # The creep is on motor 0 (PIP) and is positive; usable strikes 1, 2, 4 span 3 creep steps.
+    assert s["hold_drift_joint"] == "PIP"
+    assert s["hold_drift_rad"] > 0
+    assert s["hold_drift_mm"] == pytest.approx(s["hold_drift_rad"] * 80.0)
+    assert s["hold_per_motor"][0]["offset_from_target_rad"] == pytest.approx(0.001 * (1 + 2 + 4) / 3, abs=1e-6)
+
+
+def test_impact_summary_command_line_rule_overrides_the_run_file(tmp_path) -> None:
+    from experiments.analysis.campaign import impact_summary
+    from experiments.analysis.load import Run
+
+    rows = [(k, 6.0, 250, 0.0, 0.0, 0.08, 0, "") for k in range(1, 5)] + [(5, 2.0, 100, 0.0, 0.0, 0.05, 0, "")]
+    run = _write_impact_run(tmp_path, rows)
+
+    lenient = impact_summary(Run(run), exclusions={"min_peak_deflection_deg": 1.0})
+    assert lenient["n_strikes"] == 5 and lenient["excluded_strikes"] == []
+    strict = impact_summary(Run(run), exclusions={"min_peak_deflection_deg": 7.0})
+    assert strict["n_strikes"] == 0 and "no usable strikes" in " ".join(strict["missing"])
+
+
+def test_impact_summary_keeps_only_the_first_n_usable_strikes(tmp_path) -> None:
+    import yaml
+    from experiments.analysis.campaign import impact_summary
+    from experiments.analysis.load import Run
+
+    rows = [(k, 6.0 + 0.1 * k, 250, 0.0, 0.0, 0.08, 0, "") for k in range(1, 8)]
+    rows[2] = (3, 2.0, 100, 0.0, 0.0, 0.05, 0, "0")   # a miss in the middle
+    run = _write_impact_run(tmp_path, rows)
+    (run / "exclusions.yaml").write_text(yaml.safe_dump(
+        {"reject_notes": ["0"], "min_peak_deflection_deg": 5.0, "max_usable": 4}))
+
+    s = impact_summary(Run(run))
+
+    assert s["n_completed"] == 7
+    assert s["n_strikes"] == 4
+    assert s["excluded_strikes"] == [3, 6, 7]          # the miss, then the surplus in order
+    assert "first 4 usable kept" in s["exclusion_rule"]
+    assert s["deflection_max_deg"] == pytest.approx(6.5)  # strike 5 is the last one kept
+
+
+def test_note_matching_is_numeric_for_numbers_and_substring_for_words() -> None:
+    from experiments.analysis.campaign import _note_matches
+
+    assert _note_matches(0.0, ["0", "1"])           # the loader turned "0" into 0.0
+    assert _note_matches("1", ["0", "1"])
+    assert not _note_matches(float("nan"), ["0", "1"])
+    assert not _note_matches("", ["0", "1"])
+    assert _note_matches("missed, hit the nail", ["miss"])
+    assert not _note_matches("clean", ["miss", "double"])
+    assert not _note_matches("10", ["0", "1"])       # 10 is not 0 or 1
 
 
 # --- pose safety ----------------------------------------------------------

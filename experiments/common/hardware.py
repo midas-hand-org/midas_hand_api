@@ -93,6 +93,8 @@ def build_rig(
     sim_fault=None,
     tactile_disconnect_after_s: Optional[float] = None,
     operating_mode: Optional[int] = None,
+    tactile_median_window: Optional[int] = None,
+    tactile_publish_rate_hz: Optional[float] = None,
 ) -> Rig:
     """Construct a real or simulated rig. The single place that branches.
 
@@ -135,9 +137,14 @@ def build_rig(
         config = replace(config, operating_mode=int(operating_mode))
     tactile = None
     if need_tactile:
-        tactile = PaxiniHandSensor(
-            PaxiniConfig(port=tactile_port, fz_wrap_threshold_n=fz_wrap_threshold_n)
-        )
+        # The impact capture wants every raw frame: median_window=1 and a
+        # publish rate above the board's ~90 Hz so read_latest() never lags.
+        paxini_kwargs = {"port": tactile_port, "fz_wrap_threshold_n": fz_wrap_threshold_n}
+        if tactile_median_window is not None:
+            paxini_kwargs["median_window"] = int(tactile_median_window)
+        if tactile_publish_rate_hz is not None:
+            paxini_kwargs["publish_rate_hz"] = float(tactile_publish_rate_hz)
+        tactile = PaxiniHandSensor(PaxiniConfig(**paxini_kwargs))
     hand = MidasHand(config, tactile_sensor=tactile)
     return Rig(hand=hand, clock=real_clock, tactile=tactile, simulated=False)
 

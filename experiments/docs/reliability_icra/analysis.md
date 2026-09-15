@@ -2,8 +2,9 @@
 
 The paper bundle contains exactly four deliverables: `paper_draft.md`,
 `fig_reliability_icra.pdf`, `fig_reliability_icra.png`, and this file.
-The PDF is a 7.16 × 4.85 in vector figure with embedded TrueType fonts;
-use it at full two-column text width. Text is 8 pt at that size. The PNG is
+The PDF is a 3.5 × 5.4 in vector figure with embedded TrueType fonts, four
+panels stacked in one column; use it at single-column width. Text is 7 pt at
+that size. The PNG is
 400 dpi. The single reproduction script is
 `experiments/analysis/fig_reliability_icra.py`.
 

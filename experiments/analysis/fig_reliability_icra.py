@@ -27,6 +27,8 @@ import yaml
 from .figstyle import FINGER_COLORS, apply_ieee_style, require_matplotlib
 
 DIGITS = ("thumb", "index", "middle", "ring")
+FIG_W, FIG_H = 3.5, 5.4     # in: one IEEE column, four stacked rows
+FS = 7.0                    # pt: one below the 8 pt house style, so four rows fit FIG_H
 PLOT_DIGITS = ("index", "middle", "ring", "thumb")
 RUNS = {
     "index": ("20260906-234607", "20260907-144802"),
@@ -342,25 +344,36 @@ def plot_main(summary, table, bins, tracking_bins, out):
                          "grid.alpha": 0.7, "grid.linewidth": 0.4,
                          "xtick.major.width": 0.6, "ytick.major.width": 0.6,
                          "hatch.linewidth": 0.5, "savefig.bbox": None})
-    fig, axs = plt.subplots(2, 2, figsize=(7.16, 4.85))
-    fig.subplots_adjust(left=0.075, right=0.98, top=0.94, bottom=0.16,
-                        wspace=0.32, hspace=0.48)
-    a, b, c, d = axs.flat
+    plt.rcParams.update({"font.size": FS, "axes.titlesize": FS, "axes.labelsize": FS,
+                         "xtick.labelsize": FS, "ytick.labelsize": FS, "legend.fontsize": FS})
+    # Four rows in one IEEE column. (c) and (d) share the time axis, so only (d)
+    # carries tick labels and an x-label; the gaps are sized per pair: the (a)-(b)
+    # gap holds an x-label and a title, the (c)-(d) gap only a title.
+    fig = plt.figure(figsize=(FIG_W, FIG_H))
+    outer = fig.add_gridspec(2, 1, height_ratios=[1.17, 1.0], left=0.20, right=0.975,
+                             top=0.962, bottom=0.10, hspace=0.22)
+    gs_top = outer[0].subgridspec(2, 1, hspace=0.70)
+    gs_bot = outer[1].subgridspec(2, 1, hspace=0.38)
+    a = fig.add_subplot(gs_top[0])
+    b = fig.add_subplot(gs_top[1])
+    c = fig.add_subplot(gs_bot[0])
+    d = fig.add_subplot(gs_bot[1], sharex=c)
+    axs = (a, b, c, d)
     h = table["t_elapsed_s"] / 3600
     temperatures = np.stack([table[f"temp_c_m{i:02d}"] for i in range(13)])
     a.fill_between(h, temperatures.min(0), temperatures.max(0),
                    color="#C9D0D7", alpha=0.65, lw=0, label="Range across 13 motors")
     a.plot(h, table["temp_max_c"], color="#202020", lw=1.15, label="Hottest motor")
     a.text(11.8, 48.6, "48 °C", ha="right", va="bottom")
-    a.text(0.2, 31.4, "Automatic tactile reconnects (9)", va="bottom", fontsize=8)
+    a.text(0.2, 31.4, "Automatic tactile reconnects (9)", va="bottom", fontsize=FS)
     reconnects = summary["endurance"]["reconnect_cycle_times_h"]
     a.plot(reconnects, np.full(len(reconnects), 30.0), "|", color="#303030",
            markersize=6, markeredgewidth=0.8, ls="none")
-    a.set(title="(a) Thermal operation", ylabel="Actuator temperature (°C)",
+    a.set(title="(a) Thermal operation", ylabel="Actuator\ntemperature (°C)",
           xlabel="Elapsed time (h)", xlim=(0, 12), ylim=(28, 52))
     a.set_xticks(np.arange(0, 13, 2))
     a.set_yticks([30, 35, 40, 45, 50])
-    a.legend(loc="center right", frameon=False, fontsize=8, handlelength=1.4,
+    a.legend(loc="center right", frameon=False, fontsize=FS, handlelength=1.4,
              bbox_to_anchor=(1, 0.50))
 
     xs = np.arange(4)
@@ -371,13 +384,13 @@ def plot_main(summary, table, bins, tracking_bins, out):
                      hatch="///" if phase == "before" else None, label=label)
         for bar, value in zip(bars, vals):
             b.text(bar.get_x() + bar.get_width() / 2, value + 0.8,
-                   f"{value:.1f}", ha="center", va="bottom", fontsize=8)
-    b.set(title="(b) Fingertip repeatability", ylabel=r"Single-axis $3s$ (µm)", ylim=(0, 59))
+                   f"{value:.1f}", ha="center", va="bottom", fontsize=FS)
+    b.set(title="(b) Fingertip repeatability", ylabel="Single-axis\n$3s$ (µm)", ylim=(0, 59))
     b.set_xticks(xs, ["Index*", "Middle", "Ring", "Thumb"])
     b.set_yticks([0, 10, 20, 30, 40, 50])
     b.legend(loc="upper left", frameon=False, ncol=2, handlelength=1.2,
              columnspacing=1.0, borderaxespad=0.3)
-    b.text(0.02, 0.72, r"$n=100$ per bar", transform=b.transAxes, ha="left", fontsize=8)
+    b.text(0.02, 0.72, r"$n=100$ per bar", transform=b.transAxes, ha="left", fontsize=FS)
 
     from matplotlib.lines import Line2D
     handles = []
@@ -401,22 +414,24 @@ def plot_main(summary, table, bins, tracking_bins, out):
         d.plot(x, [row["display_relative_sd_pct"] for row in rows], **style, zorder=2)
         handles.append(Line2D([], [], color=FINGER_COLORS[digit], marker=marker,
                               ls="none", markersize=4, label=digit.title()))
-    c.set(title="(c) Joint tracking during cyclic grasping", ylabel="RMS joint tracking error (deg)",
-          ylim=(0, 4.2), xlim=(0, 12), xlabel="Elapsed time (h)")
+    c.set(title="(c) Joint tracking during cyclic grasping", ylabel="RMS tracking\nerror (deg)",
+          ylim=(0, 4.2), xlim=(0, 12))
+    c.tick_params(labelbottom=False)   # time axis shared with (d), labelled there
     c.set_yticks([0, 1, 2, 3, 4])
     c.text(0.98, 0.96, "Solid: loaded; dotted: open", transform=c.transAxes,
-           ha="right", va="top", fontsize=8)
-    d.set(title="(d) Local tactile variation", ylabel="Within-window relative SD (%)",
+           ha="right", va="top", fontsize=FS)
+    d.set(title="(d) Local tactile variation", ylabel="Within-window\nrelative SD (%)",
           ylim=(0, 42), xlim=(0, 12), xlabel="Elapsed time (h)")
     d.set_yticks([0, 10, 20, 30, 40])
     d.text(0.98, 0.96, "Lines: 25-min moving mean\nFaint points: 5-min values",
-           transform=d.transAxes, ha="right", va="top", fontsize=8)
+           transform=d.transAxes, ha="right", va="top", fontsize=FS)
     for ax in (c, d):
         ax.set_xticks(np.arange(0, 13, 2))
-    fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.54, 0.025),
-               ncol=4, frameon=False, handlelength=1.1, columnspacing=2)
-    for ax in axs.flat:
-        ax.set_title(ax.get_title(), loc="left", fontsize=8)
+    # shared finger key under the last panel, centred on the axes column
+    fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5875, 0.0),
+               ncol=4, frameon=False, handlelength=1.1, columnspacing=1.6)
+    for ax in axs:
+        ax.set_title(ax.get_title(), loc="left", fontsize=FS)
         ax.set_title("", loc="center")
         ax.set_axisbelow(True)
         ax.grid(axis="x", visible=False)
@@ -490,8 +505,9 @@ def write_analysis(summary, repeat_rows, table, bins, out):
 
 The paper bundle contains exactly four deliverables: `paper_draft.md`,
 `fig_reliability_icra.pdf`, `fig_reliability_icra.png`, and this file.
-The PDF is a 7.16 × 4.85 in vector figure with embedded TrueType fonts;
-use it at full two-column text width. Text is 8 pt at that size. The PNG is
+The PDF is a {FIG_W} × {FIG_H} in vector figure with embedded TrueType fonts, four
+panels stacked in one column; use it at single-column width. Text is {FS:g} pt at
+that size. The PNG is
 400 dpi. The single reproduction script is
 `experiments/analysis/fig_reliability_icra.py`.
 

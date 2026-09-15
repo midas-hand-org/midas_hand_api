@@ -16,9 +16,10 @@ Usage::
 
     python -m experiments.analysis.fig_impact_paper <impact_run_dir> \
         --before <post_endurance repeatability run> --after <post_impact repeatability run> \
-        [--out <dir>]
+        [--out <dir>] [--height-in <inches>]
 
-Without ``--before/--after`` panel (c) is drawn as a placeholder.
+Without ``--before/--after`` panel (c) is drawn as a placeholder. ``--height-in``
+defaults to 4.9; 3.78 gives a saved page 80 % as tall for a tighter column.
 """
 
 import argparse
@@ -37,6 +38,8 @@ _ap.add_argument("run")
 _ap.add_argument("--before", default=None, help="repeatability run before the block (post_endurance)")
 _ap.add_argument("--after", default=None, help="repeatability run after the block (post_impact)")
 _ap.add_argument("--out", default=None)
+_ap.add_argument("--height-in", type=float, default=4.9,
+                 help="figure height in inches. 4.9 is the original; 3.78 makes the saved page 80 %% as tall.")
 _args = _ap.parse_args()
 RUN = Path(_args.run)
 OUT = Path(_args.out) if _args.out else RUN / "figures"
@@ -105,7 +108,7 @@ n = len(events)
 # ---------------------------------------------------------------------------
 # figure
 # ---------------------------------------------------------------------------
-fig = plt.figure(figsize=(3.5, 4.9))  # IEEE single column is 3.5 in
+fig = plt.figure(figsize=(3.5, _args.height_in))  # IEEE single column is 3.5 in
 gs = fig.add_gridspec(2, 2, height_ratios=[1.0, 0.95],
                       left=0.15, right=0.985, top=0.95, bottom=0.085, wspace=0.66, hspace=0.50)
 ax_a = fig.add_subplot(gs[0, 0])
@@ -137,7 +140,7 @@ ax_a.set_xticks([0, 100, 200])
 ax_a.set_yticks([-2, 0, 2, 4, 6, 8])
 ax_a.set_xlabel("time from trigger (ms)")
 ax_a.set_ylabel("deflection (°)")
-ax_a.set_title("(a) Joint deflection", loc="left")
+ax_a.set_title("(a) Joint deflection", loc="center")
 ax_a.legend(loc="upper right", handlelength=1.2, labelspacing=0.2, borderaxespad=0.2)
 
 # (b) current on the struck joint's motor, against the goal-current limit
@@ -156,7 +159,7 @@ ax_b.set_xticks([0, 100, 200])
 ax_b.set_yticks([0, 200, 400, 600])
 ax_b.set_xlabel("time from trigger (ms)")
 ax_b.set_ylabel("PIP motor current (mA)")
-ax_b.set_title("(b) Actuator effort", loc="left")
+ax_b.set_title("(b) Actuator effort", loc="center")
 
 # (c) dial-indicator repeatability before vs after the block
 def dial_values(path):
@@ -188,6 +191,7 @@ if before is not None and after is not None:
 
     edge = np.ceil(max(np.abs(dev_b).max(), np.abs(dev_a).max()) / 5.0) * 5.0 + 5.0
     xs = np.linspace(-edge, edge, 600)
+    _peak = 0.0
     for dev, st, col, label in (
         (dev_b, st_b, PHASE_COLORS["baseline"], "before impact"),      # blue
         (dev_a, st_a, PHASE_COLORS["post_impact"], f"after {n} impacts"),  # red
@@ -196,21 +200,23 @@ if before is not None and after is not None:
         # Scott's rule, which would draw the quantisation as ripples.
         kde = gaussian_kde(dev, bw_method=3.0 / dev.std(ddof=1))
         ys = kde(xs)
+        _peak = max(_peak, float(ys.max()))
         ax_d.fill_between(xs, 0, ys, color=col, alpha=0.18, lw=0)
         ax_d.plot(xs, ys, color=col, lw=1.4,
                   label=f"{label}\n$\\sigma$ = {st['std'] * 1e3:.1f} µm")
     ax_d.axvline(0, color=MUTED, lw=0.5)
     ax_d.set_xlim(-edge, edge)
-    ax_d.set_ylim(0, ax_d.get_ylim()[1] * 2.1)  # the legend sits above the peaks
+    ax_d.set_ylim(0, _peak * 2.1)  # provisional; re-set below from the legend's rendered edge
     ax_d.set_yticks([])
     ax_d.set_xlabel("fingertip position $-$ mean (µm)")
     ax_d.set_ylabel("density")
     ax_d.grid(False)
     ax_d.set_xticks([-40, -20, 0, 20, 40])
-    ax_d.legend(loc="upper left", handlelength=1.2, labelspacing=0.5, borderaxespad=0.2,
-                frameon=True, framealpha=1.0, edgecolor="none", facecolor="white")
-    ax_d.set_title("(c) Repeatability, 100 trials", loc="left")
+    _leg = ax_d.legend(loc="upper left", handlelength=1.2, labelspacing=0.5, borderaxespad=0.2,
+                       frameon=True, framealpha=1.0, edgecolor="none", facecolor="white")
+    ax_d.set_title("(c) Repeatability, 100 trials", loc="center")
 else:
+    _leg, _peak = None, 0.0
     ax_d.set_axis_off()
     ax_d.add_patch(plt.Rectangle((0.0, 0.0), 1.0, 1.0, transform=ax_d.transAxes, fill=False,
                                  ls=(0, (3, 2)), lw=0.7, ec=MUTED))
@@ -219,7 +225,7 @@ else:
               transform=ax_d.transAxes, ha="center", va="center", fontsize=6.2, color=INK, wrap=True)
     ax_d.text(0.5, 0.22, "pending needle readings from video", transform=ax_d.transAxes, ha="center", va="center",
               fontsize=5.9, color=MUTED, style="italic")
-    ax_d.set_title("(c) Repeatability before / after", loc="left")
+    ax_d.set_title("(c) Repeatability before / after", loc="center")
 
 # (d) the test setup, as line art in the figure's own font. Not to scale: the
 # hand is enlarged so the struck pad is legible next to a 533 mm rod. The hand
@@ -229,7 +235,7 @@ from matplotlib.patches import Arc, Circle, FancyBboxPatch, Rectangle
 ax = ax_e
 ax.set_aspect("equal")
 ax.set_axis_off()
-ax.set_xlim(-3.4, 5.4)
+ax.set_xlim(-3.4, 5.1)
 ax.set_ylim(-0.3, 10.6)
 LW = 1.0
 pivot = np.array([2.0, 9.3])
@@ -241,7 +247,7 @@ release = pivot + length * np.array([-np.sin(theta), -np.cos(theta)])
 ax.plot([0.9, 3.1], [10.2, 10.2], color=INK, lw=LW)
 ax.plot([pivot[0], pivot[0]], [pivot[1] + 0.18, 10.2], color=INK, lw=LW)
 # bench, mount, and the hand standing upright with the finger pointing up
-ax.plot([-0.4, 5.2], [0.0, 0.0], color=INK, lw=LW)
+ax.plot([-0.6, 4.7], [0.0, 0.0], color=INK, lw=LW)
 ax.add_patch(Rectangle((1.55, 0.0), 2.2, 0.6, fill=False, ec=INK, lw=LW))        # vise / angle plate
 ax.add_patch(FancyBboxPatch((1.15, 0.6), 3.0, 1.6, boxstyle="round,pad=0.02,rounding_size=0.3",
                             fill=False, ec=INK, lw=LW))                            # palm
@@ -266,10 +272,45 @@ ax.text(pivot[0] - 0.95, pivot[1] - 1.75, "60°", fontsize=NOTE, color=INK, ha="
 ax.text(pivot[0] + 0.4, pivot[1] + 0.3, "pivot", fontsize=NOTE, color=INK, ha="left", va="center")
 ax.text(pivot[0] + 0.35, pivot[1] - 2.3, "rod", fontsize=NOTE, color=INK, ha="left", va="center")
 ax.text(release[0] - 0.9, release[1] - 0.45, "release", fontsize=NOTE, color=MUTED, ha="left", va="top")
-ax.text(3.3, 4.45, "fingertip", fontsize=NOTE, color=INK, ha="left", va="center")
-ax.text(4.35, 1.4, "hand", fontsize=NOTE, color=INK, ha="left", va="center")
-ax.text(4.0, 0.3, "mount", fontsize=NOTE, color=MUTED, ha="left", va="center")
-ax.set_title("(d) Test setup", loc="left")
+# part labels sit in the empty left flank, so nothing spills past the right edge
+ax.text(2.05, 3.95, "fingertip", fontsize=NOTE, color=INK, ha="right", va="center")  # below the striker cap
+ax.text(0.8, 1.4, "hand", fontsize=NOTE, color=INK, ha="right", va="center")
+ax.text(1.2, 0.3, "mount", fontsize=NOTE, color=MUTED, ha="right", va="center")
+ax.set_title("(d) Test setup", loc="center")
+
+# ---------------------------------------------------------------------------
+# post-layout fixes; both need a rendered figure
+# ---------------------------------------------------------------------------
+fig.canvas.draw()
+_r = fig.canvas.get_renderer()
+# (c): the legend is positioned in axes coordinates, so its rendered bottom edge
+# sets the y-limit: the taller peak stays 6 % of the axis height below it at any
+# figure height, instead of a fixed headroom factor that fits only one height.
+if _leg is not None:
+    _lb = _leg.get_window_extent(_r).transformed(ax_d.transAxes.inverted())
+    ax_d.set_ylim(0, _peak / max(_lb.y0 - 0.06, 0.30))
+# (d): centre the schematic on panel (c)'s full extent, x-label included, rather
+# than on the bare axes box, which left it sitting high. The box is stretched down
+# to (c)'s tight bottom and the limits are widened to fill it at equal aspect, so
+# the drawing keeps its scale and the title stays level with (c)'s.
+_bb_c = ax_d.get_tightbbox(_r).transformed(fig.transFigure.inverted())
+_pe = ax_e.get_position(original=True)
+_box = [_pe.x0, _bb_c.y0, _pe.width, _pe.y1 - _bb_c.y0]
+_w_in, _h_in = _box[2] * fig.get_figwidth(), _box[3] * fig.get_figheight()
+_x0, _x1 = ax_e.get_xlim()
+_y0, _y1 = ax_e.get_ylim()
+_xc, _yc = 0.5 * (_x0 + _x1), 0.5 * (_y0 + _y1)
+_H = (_x1 - _x0) * _h_in / _w_in            # data height that fills the box at equal aspect
+# Centre the drawing on (c)'s visible extent, title top to x-label bottom, rather
+# than on the box centre: the title sits above the box, so the two differ by half
+# its height. Positive shift = the drawing must sit above the box centre.
+_shift = (0.5 * (_bb_c.y0 + _bb_c.y1) - (_box[1] + 0.5 * _box[3])) * fig.get_figheight() * (_x1 - _x0) / _w_in
+ax_e.set_position(_box)
+if _H >= (_y1 - _y0):
+    ax_e.set_ylim(_yc - _shift - _H / 2, _yc - _shift + _H / 2)
+else:
+    _W = (_y1 - _y0) * _w_in / _h_in
+    ax_e.set_xlim(_xc - _W / 2, _xc + _W / 2)
 
 paths = save(fig, OUT, "fig_impact_paper")
 for p in paths:

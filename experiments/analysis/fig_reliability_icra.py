@@ -385,12 +385,12 @@ def plot_main(summary, table, bins, tracking_bins, out):
         for bar, value in zip(bars, vals):
             b.text(bar.get_x() + bar.get_width() / 2, value + 0.8,
                    f"{value:.1f}", ha="center", va="bottom", fontsize=FS)
-    b.set(title="(b) Fingertip repeatability", ylabel="Single-axis\n$3s$ (µm)", ylim=(0, 59))
+    b.set(title="(b) Fingertip repeatability", ylabel="Repeatability,\n$3\\sigma$ (µm)", ylim=(0, 59))
     b.set_xticks(xs, ["Index*", "Middle", "Ring", "Thumb"])
     b.set_yticks([0, 10, 20, 30, 40, 50])
     b.legend(loc="upper left", frameon=False, ncol=2, handlelength=1.2,
              columnspacing=1.0, borderaxespad=0.3)
-    b.text(0.02, 0.72, r"$n=100$ per bar", transform=b.transAxes, ha="left", fontsize=FS)
+    b.text(0.02, 0.72, r"$3\sigma$ of $n=100$ positions", transform=b.transAxes, ha="left", fontsize=FS)
 
     from matplotlib.lines import Line2D
     handles = []
@@ -454,7 +454,7 @@ def write_analysis(summary, repeat_rows, table, bins, out):
     closed = stream["phases"]["closed"]
     opened = stream["phases"]["open"]
     repeat_table = md_table(
-        ["Digit", "Before 3s (µm)", "After 3s (µm)", "Before drift (µm)", "After drift (µm)", "Before/after lag-1 correlation"],
+        ["Digit", "Before 3σ (µm)", "After 3σ (µm)", "Before drift (µm)", "After drift (µm)", "Before/after lag-1 correlation"],
         [[d.title(), f"{s['repeatability'][d]['before']['r_3s_um']:.4f}",
           f"{s['repeatability'][d]['after']['r_3s_um']:.4f}",
           f"{s['repeatability'][d]['before']['last20_minus_first20_um']:+.4f}",
@@ -854,8 +854,12 @@ were recorded each cycle.
 For repeatability, each digit approached its target from the open configuration
 100 times under position control, at a nominal 3 s interval. Single-axis
 dial-indicator readings were transcribed from video in 1.27 µm increments.
-We report $R=3s$, where $s$ is the sample standard deviation of all 100
-readings. Within-session drift was retained; one operator-confirmed decimal
+We report repeatability as $3\sigma$, three times the sample standard
+deviation of the 100 fingertip positions, following the pose-repeatability
+convention of ISO 9283. It is the width of the band that contains about 99.7%
+of arrivals at the commanded pose, so a smaller value means the fingertip
+returns more consistently to the same place; it says nothing about accuracy,
+i.e. how far that place is from the commanded one. Within-session drift was retained; one operator-confirmed decimal
 transcription error in the ring baseline was corrected in the derived data.
 Saved joint calibration offsets were unchanged. The post-test battery began
 approximately 30 min after endurance; maximum actuator temperatures during
@@ -904,7 +908,7 @@ resistive contact. The largest recorded hold-phase current sample was
 {e['maximum_sampled_hold_current_ma']:.0f} mA; neither this measurement nor the
 profile setting establishes a collision peak or absolute contact force.
 
-Post-endurance $R$ values were **{after} µm** for the index, middle,
+Post-endurance repeatability ($3\sigma$) was **{after} µm** for the index, middle,
 ring, and thumb, respectively, compared with {before} µm before endurance
 (Fig. 1b). All post-test spreads were below 21 µm with drift retained.
 The thumb and middle baselines exhibited first-to-last 20-trial mean changes
@@ -935,8 +939,10 @@ collection at the tested load and duty cycle.
 **Fig. 1.** MIDAS reliability during {e['cycles']:,} grasp–release cycles over
 12 h. **(a)** Hottest actuator and temperature range across all 13 actuators;
 ticks indicate nine automatic tactile reconnections. **(b)** Single-axis
-fingertip repeatability, $3s$ from 100 dial readings per digit and condition,
-with all within-session drift retained. The index baseline (*) preceded the
+fingertip repeatability, expressed as $3\sigma$ of 100 dial-indicator readings
+per digit and condition (three standard deviations of the fingertip position;
+a smaller bar means the fingertip returned more consistently to the same
+place), with all within-session drift retained. The index baseline (*) preceded the
 gain change; all post-test targets were 0.02 rad more flexed. **(c)** Per-digit
 RMS joint tracking error at the loaded (solid, filled markers) and open
 (dotted, hollow markers) poses, shown as five-minute medians. Loaded residuals

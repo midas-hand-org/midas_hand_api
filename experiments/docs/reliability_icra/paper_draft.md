@@ -28,8 +28,12 @@ were recorded each cycle.
 For repeatability, each digit approached its target from the open configuration
 100 times under position control, at a nominal 3 s interval. Single-axis
 dial-indicator readings were transcribed from video in 1.27 µm increments.
-We report $R=3s$, where $s$ is the sample standard deviation of all 100
-readings. Within-session drift was retained; one operator-confirmed decimal
+We report repeatability as $3\sigma$, three times the sample standard
+deviation of the 100 fingertip positions, following the pose-repeatability
+convention of ISO 9283. It is the width of the band that contains about 99.7%
+of arrivals at the commanded pose, so a smaller value means the fingertip
+returns more consistently to the same place; it says nothing about accuracy,
+i.e. how far that place is from the commanded one. Within-session drift was retained; one operator-confirmed decimal
 transcription error in the ring baseline was corrected in the derived data.
 Saved joint calibration offsets were unchanged. The post-test battery began
 approximately 30 min after endurance; maximum actuator temperatures during
@@ -78,7 +82,7 @@ resistive contact. The largest recorded hold-phase current sample was
 183 mA; neither this measurement nor the
 profile setting establishes a collision peak or absolute contact force.
 
-Post-endurance $R$ values were **12.3, 20.1, 18.5, 20.3 µm** for the index, middle,
+Post-endurance repeatability ($3\sigma$) was **12.3, 20.1, 18.5, 20.3 µm** for the index, middle,
 ring, and thumb, respectively, compared with 20.1, 30.3, 19.4, 48.7 µm before endurance
 (Fig. 1b). All post-test spreads were below 21 µm with drift retained.
 The thumb and middle baselines exhibited first-to-last 20-trial mean changes
@@ -109,8 +113,10 @@ collection at the tested load and duty cycle.
 **Fig. 1.** MIDAS reliability during 17,028 grasp–release cycles over
 12 h. **(a)** Hottest actuator and temperature range across all 13 actuators;
 ticks indicate nine automatic tactile reconnections. **(b)** Single-axis
-fingertip repeatability, $3s$ from 100 dial readings per digit and condition,
-with all within-session drift retained. The index baseline (*) preceded the
+fingertip repeatability, expressed as $3\sigma$ of 100 dial-indicator readings
+per digit and condition (three standard deviations of the fingertip position;
+a smaller bar means the fingertip returned more consistently to the same
+place), with all within-session drift retained. The index baseline (*) preceded the
 gain change; all post-test targets were 0.02 rad more flexed. **(c)** Per-digit
 RMS joint tracking error at the loaded (solid, filled markers) and open
 (dotted, hollow markers) poses, shown as five-minute medians. Loaded residuals

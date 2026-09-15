@@ -179,7 +179,7 @@ There is no detrending, trimming, trial rejection, pooling across digits,
 or fitted correction. “Drift” below is the last 20-trial mean minus the first
 20-trial mean; it is a descriptive diagnostic, not a removed component.
 
-| Digit | Before 3s (µm) | After 3s (µm) | Before drift (µm) | After drift (µm) | Before/after lag-1 correlation |
+| Digit | Before 3σ (µm) | After 3σ (µm) | Before drift (µm) | After drift (µm) | Before/after lag-1 correlation |
 | --- | --- | --- | --- | --- | --- |
 | Index | 20.1315 | 12.2532 | -0.7620 | -5.5245 | 0.736 / 0.728 |
 | Middle | 30.2506 | 20.1246 | -25.0190 | -5.8420 | 0.847 / 0.399 |

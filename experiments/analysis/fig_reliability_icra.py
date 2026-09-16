@@ -53,6 +53,10 @@ STAT_OVERRIDES = {
 STYLES = {"thumb": ("-", "o"), "index": ("--", "s"),
           "middle": ("-.", "^"), "ring": (":", "D")}
 PHASE_COLORS = {"before": "#565656", "after": "#2A69A2"}
+#: Frame-drop ticks in panel (a). The same red as figstyle's ring/post-impact
+#: hue, so the figure uses one red throughout; this module shadows
+#: figstyle.PHASE_COLORS with its own before/after pair, hence the literal.
+DROP_COLOR = "#B91C1C"
 MOTORS = {"thumb": [0, 1, 2, 3], "index": [4, 5, 6],
           "middle": [7, 8, 9], "ring": [10, 11, 12]}
 NS = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
@@ -392,9 +396,9 @@ def plot_main(summary, table, bins, tracking_bins, out):
                    color="#C9D0D7", alpha=0.65, lw=0, label="Range across 13 motors")
     a.plot(h, table["temp_max_c"], color="#202020", lw=1.15, label="Hottest motor")
     a.text(11.8, 48.6, "48 °C", ha="right", va="bottom")
-    a.text(0.2, 31.4, "Tactile frame drops (9)", va="bottom", fontsize=FS)
+    a.text(0.2, 31.4, "Tactile frame drops (9)", va="bottom", fontsize=FS, color=DROP_COLOR)
     reconnects = summary["endurance"]["reconnect_cycle_times_h"]
-    a.plot(reconnects, np.full(len(reconnects), 30.0), "|", color="#303030",
+    a.plot(reconnects, np.full(len(reconnects), 30.0), "|", color=DROP_COLOR,
            markersize=6, markeredgewidth=0.8, ls="none")
     a.set(title="(a) Thermal operation", ylabel="Actuator\ntemperature (°C)",
           xlabel="Elapsed time (h)", xlim=(0, 12), ylim=(28, 52))
@@ -413,7 +417,7 @@ def plot_main(summary, table, bins, tracking_bins, out):
             b.text(bar.get_x() + bar.get_width() / 2, value + 0.8,
                    f"{value:.1f}", ha="center", va="bottom", fontsize=FS)
     b.set(title="(b) Fingertip repeatability", ylabel="Repeatability,\n$3\\sigma$ (µm)", ylim=(0, 59))
-    b.set_xticks(xs, ["Index*", "Middle", "Ring", "Thumb"])
+    b.set_xticks(xs, ["Index", "Middle", "Ring", "Thumb"])
     b.set_yticks([0, 10, 20, 30, 40, 50])
     b.legend(loc="upper left", frameon=False, ncol=2, handlelength=1.2,
              columnspacing=1.0, borderaxespad=0.3)
@@ -979,8 +983,8 @@ ticks mark nine tactile frame drops, each re-established automatically. **(b)** 
 fingertip repeatability, expressed as $3\sigma$ of 100 dial-indicator readings
 per digit and condition (three standard deviations of the fingertip position;
 a smaller bar means the fingertip returned more consistently to the same
-place), with all within-session drift retained. The index baseline (*) preceded the
-gain change; all post-test targets were 0.02 rad more flexed. **(c)** Per-digit
+place), with all within-session drift retained. All post-test targets were
+0.02 rad more flexed. **(c)** Per-digit
 RMS joint tracking error at the loaded (solid, filled markers) and open
 (dotted, hollow markers) poses, shown as five-minute medians. Loaded residuals
 reflect contact-constrained equilibrium. **(d)** Local tactile relative SD,

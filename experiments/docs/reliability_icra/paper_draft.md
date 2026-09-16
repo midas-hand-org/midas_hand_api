@@ -116,8 +116,8 @@ ticks mark nine tactile frame drops, each re-established automatically. **(b)** 
 fingertip repeatability, expressed as $3\sigma$ of 100 dial-indicator readings
 per digit and condition (three standard deviations of the fingertip position;
 a smaller bar means the fingertip returned more consistently to the same
-place), with all within-session drift retained. The index baseline (*) preceded the
-gain change; all post-test targets were 0.02 rad more flexed. **(c)** Per-digit
+place), with all within-session drift retained. All post-test targets were
+0.02 rad more flexed. **(c)** Per-digit
 RMS joint tracking error at the loaded (solid, filled markers) and open
 (dotted, hollow markers) poses, shown as five-minute medians. Loaded residuals
 reflect contact-constrained equilibrium. **(d)** Local tactile relative SD,

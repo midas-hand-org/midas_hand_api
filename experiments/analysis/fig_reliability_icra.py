@@ -28,6 +28,12 @@ from .figstyle import FINGER_COLORS, apply_ieee_style, require_matplotlib
 
 DIGITS = ("thumb", "index", "middle", "ring")
 FIG_W, FIG_H = 3.5, 5.4     # in: one IEEE column, four stacked rows
+#: Left edge of the axes column, in figure fractions. Sized so the widest
+#: two-line y-label clears the canvas edge by about as much as the axes clear
+#: the right edge; measured from the render, not guessed. Too small clips the
+#: labels, and savefig uses bbox_inches=None to keep the 3.5 in width exact,
+#: so nothing downstream trims the margin for us.
+LEFT_MARGIN = 0.145
 FS = 7.0                    # pt: one below the 8 pt house style, so four rows fit FIG_H
 PLOT_DIGITS = ("index", "middle", "ring", "thumb")
 RUNS = {
@@ -381,7 +387,7 @@ def plot_main(summary, table, bins, tracking_bins, out):
     # carries tick labels and an x-label; the gaps are sized per pair: the (a)-(b)
     # gap holds an x-label and a title, the (c)-(d) gap only a title.
     fig = plt.figure(figsize=(FIG_W, FIG_H))
-    outer = fig.add_gridspec(2, 1, height_ratios=[1.17, 1.0], left=0.20, right=0.975,
+    outer = fig.add_gridspec(2, 1, height_ratios=[1.17, 1.0], left=LEFT_MARGIN, right=0.975,
                              top=0.962, bottom=0.10, hspace=0.22)
     gs_top = outer[0].subgridspec(2, 1, hspace=0.70)
     gs_bot = outer[1].subgridspec(2, 1, hspace=0.38)

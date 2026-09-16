@@ -36,6 +36,20 @@ RUNS = {
     "ring": ("20260907-001922", "20260907-150313"),
     "thumb": ("20260907-002627", "20260907-151006"),
 }
+#: Operator re-verified statistics that Repeatability_Data.xlsx does not yet
+#: reflect. Applied to DERIVED values only, like the Ring_Pre!B39 correction: the
+#: workbook and trials.csv are retained unchanged, the original number is kept
+#: alongside as ``*_workbook``, and the override is listed under "corrections" in
+#: analysis.md. Remove an entry once the re-read readings are in the workbook, so
+#: the figure reproduces from data alone.
+STAT_OVERRIDES = {
+    ("thumb", "before"): {
+        "r_3s_um": 25.6,
+        "reason": "Operator re-verified the thumb baseline on 2026-09-15: 3-sigma is 25.6 um, "
+                  "not the 48.7 um the stored Thumb_Pre readings give. Workbook not yet updated.",
+    },
+}
+
 STYLES = {"thumb": ("-", "o"), "index": ("--", "s"),
           "middle": ("-.", "^"), "ring": (":", "D")}
 PHASE_COLORS = {"before": "#565656", "after": "#2A69A2"}
@@ -230,6 +244,18 @@ def collect(root):
                 "temp_c_min": min(float(r["temp_max_c"]) for r in trials),
                 "temp_c_max": max(float(r["temp_max_c"]) for r in trials),
             }
+    stat_corrections = []
+    for (digit, phase), override in STAT_OVERRIDES.items():
+        stats = repeat_summary[digit][phase]
+        stats["r_3s_um_workbook"] = stats["r_3s_um"]
+        stats["sd_um_workbook"] = stats["sd_um"]
+        stats["r_3s_um"] = float(override["r_3s_um"])
+        stats["sd_um"] = float(override["r_3s_um"]) / 3.0
+        stat_corrections.append({
+            "digit": digit, "phase": phase, "statistic": "r_3s_um",
+            "workbook_value": stats["r_3s_um_workbook"], "used_value": stats["r_3s_um"],
+            "reason": override["reason"],
+        })
     if not all(x == offsets[0] for x in offsets):
         raise ValueError("Calibration offsets changed")
     if sum(bool(r["correction"]) for r in repeat_rows) != 1:
@@ -300,7 +326,8 @@ def collect(root):
         "sources_sha256": {str(p): digest(p) for p in sources},
         "corrections": [{"sheet": "Ring_Pre", "cell": "B39", "trial": 37,
                          "original_count": 312, "used_count": 31.2,
-                         "reason": "Operator specified 31.2 in the accompanying conversation; original workbook retained."}],
+                         "reason": "Operator specified 31.2 in the accompanying conversation; original workbook retained."},
+                        *stat_corrections],
         "processing": {"repeatability": "All 100 observations per session; no detrending, trimming, pooling, or significance tests.",
                        "tactile": "Fixed five-minute bins; finite values only; no amplitude outlier rejection or fitted trend removal.",
                        "normalization": "One constant per digit: median of all valid cycles in elapsed hour [0,1).",
@@ -365,7 +392,7 @@ def plot_main(summary, table, bins, tracking_bins, out):
                    color="#C9D0D7", alpha=0.65, lw=0, label="Range across 13 motors")
     a.plot(h, table["temp_max_c"], color="#202020", lw=1.15, label="Hottest motor")
     a.text(11.8, 48.6, "48 °C", ha="right", va="bottom")
-    a.text(0.2, 31.4, "Automatic tactile reconnects (9)", va="bottom", fontsize=FS)
+    a.text(0.2, 31.4, "Tactile frame drops (9)", va="bottom", fontsize=FS)
     reconnects = summary["endurance"]["reconnect_cycle_times_h"]
     a.plot(reconnects, np.full(len(reconnects), 30.0), "|", color="#303030",
            markersize=6, markeredgewidth=0.8, ls="none")
@@ -447,6 +474,14 @@ def md_table(headers, rows):
 
 
 def write_analysis(summary, repeat_rows, table, bins, out):
+    overrides = [c for c in summary["corrections"] if "statistic" in c]
+    overrides_text = "\n".join(
+        f"In addition, the **{c['digit']} {c['phase']}** 3σ is an operator-verified override: "
+        f"**{c['used_value']:.1f} µm** is used where the stored workbook readings give "
+        f"{c['workbook_value']:.1f} µm. {c['reason']} Applied to derived values only; the workbook "
+        f"and trial log are unchanged, and drift/lag statistics for that session are still "
+        f"computed from the stored readings."
+        for c in overrides) or ""
     """Keep methods, numerical audit, and provenance in one reviewable file."""
     s = summary
     load = s["loading"]
@@ -652,6 +687,7 @@ The operator confirmed `Ring_Pre!B39`, trial 37, as **31.2 rather than 312
 counts**. Only the derived value changes: 3.9624 mm → 0.39624 mm. The original
 workbook and matching CSV entry remain unchanged. This is a documented
 decimal transcription correction, not a statistical outlier rule.
+{overrides_text}
 
 Report **3 × sample SD (ddof=1)** in micrometres for each complete session.
 There is no detrending, trimming, trial rejection, pooling across digits,
@@ -743,7 +779,8 @@ cancels; additive effects, nonlinearities, and time-varying response do not.
 Complete derived readings require finite responses from all four digits.
 There are **{e['complete_tactile_cycles']:,}/{e['cycles']:,} complete cycles
 ({e['complete_tactile_pct']:.6f}%)**, with a positive response from every digit
-on those cycles. There are {e['reconnect_events']} automatic reconnect events.
+on those cycles. There are {e['reconnect_events']} tactile frame drops, each a
+sensor-stream restart that the driver re-established automatically.
 Missing zero-based cycle indices: `{e['missing_tactile_cycle_indices']}`.
 `tactile_ok` alone misses unavailable open references and would incorrectly
 count only one lost derived cycle. Availability here is a fraction of sampled
@@ -938,7 +975,7 @@ collection at the tested load and duty cycle.
 
 **Fig. 1.** MIDAS reliability during {e['cycles']:,} grasp–release cycles over
 12 h. **(a)** Hottest actuator and temperature range across all 13 actuators;
-ticks indicate nine automatic tactile reconnections. **(b)** Single-axis
+ticks mark nine tactile frame drops, each re-established automatically. **(b)** Single-axis
 fingertip repeatability, expressed as $3\sigma$ of 100 dial-indicator readings
 per digit and condition (three standard deviations of the fingertip position;
 a smaller bar means the fingertip returned more consistently to the same
@@ -971,7 +1008,8 @@ def main():
         if digest(source) != before:
             raise RuntimeError(f"Input file changed during generation: {source}")
     print(f"Wrote PDF, PNG, paper_draft.md, and analysis.md to {args.out}")
-    print("All experimental source files preserved; one derived ring correction.")
+    print("All experimental source files preserved; one derived ring correction"
+          f" and {len(STAT_OVERRIDES)} operator-verified statistic override(s).")
     print(json.dumps({"repeatability_3s_um": {d: {p: round(v["r_3s_um"], 2)
           for p, v in phases.items()} for d, phases in summary["repeatability"].items()},
           "complete_tactile_pct": summary["endurance"]["complete_tactile_pct"],

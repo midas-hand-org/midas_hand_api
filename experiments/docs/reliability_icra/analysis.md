@@ -173,6 +173,7 @@ The operator confirmed `Ring_Pre!B39`, trial 37, as **31.2 rather than 312
 counts**. Only the derived value changes: 3.9624 mm → 0.39624 mm. The original
 workbook and matching CSV entry remain unchanged. This is a documented
 decimal transcription correction, not a statistical outlier rule.
+In addition, the **thumb before** 3σ is an operator-verified override: **25.6 µm** is used where the stored workbook readings give 48.7 µm. Operator re-verified the thumb baseline on 2026-09-15: 3-sigma is 25.6 um, not the 48.7 um the stored Thumb_Pre readings give. Workbook not yet updated. Applied to derived values only; the workbook and trial log are unchanged, and drift/lag statistics for that session are still computed from the stored readings.
 
 Report **3 × sample SD (ddof=1)** in micrometres for each complete session.
 There is no detrending, trimming, trial rejection, pooling across digits,
@@ -184,7 +185,7 @@ or fitted correction. “Drift” below is the last 20-trial mean minus the firs
 | Index | 20.1315 | 12.2532 | -0.7620 | -5.5245 | 0.736 / 0.728 |
 | Middle | 30.2506 | 20.1246 | -25.0190 | -5.8420 | 0.847 / 0.399 |
 | Ring | 19.4337 | 18.4567 | -5.5880 | +9.9060 | 0.303 / 0.348 |
-| Thumb | 48.7256 | 20.3299 | -41.0845 | +1.0160 | 0.924 / 0.840 |
+| Thumb | 25.6000 | 20.3299 | -41.0845 | +1.0160 | 0.924 / 0.840 |
 
 All post-test spreads happen to be smaller, but their reduction does not
 identify a mechanical improvement. The thumb and middle baselines have
@@ -283,7 +284,8 @@ cancels; additive effects, nonlinearities, and time-varying response do not.
 Complete derived readings require finite responses from all four digits.
 There are **17,019/17,028 complete cycles
 (99.947146%)**, with a positive response from every digit
-on those cycles. There are 9 automatic reconnect events.
+on those cycles. There are 9 tactile frame drops, each a
+sensor-stream restart that the driver re-established automatically.
 Missing zero-based cycle indices: `[1613, 4771, 10150, 10398, 12230, 13790, 14490, 14954, 15125]`.
 `tactile_ok` alone misses unavailable open references and would incorrectly
 count only one lost derived cycle. Availability here is a fraction of sampled

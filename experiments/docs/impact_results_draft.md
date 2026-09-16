@@ -23,8 +23,9 @@ before analysis (operator-noted misses and glancing contacts with a peak
 deflection below 5°) and the first 30 usable strikes are reported.
 
 **Results.** On every strike the PIP deflected 6.3 ± 0.6° (maximum 7.5°,
-leaving 4.5° to its extension stop) and the MCP 4.3°, and both returned to the
-commanded pose within 80 ms (Fig. X(a)). The servo's effort during the strike was small: the peak actuator current
+leaving 4.5° to its extension stop) and the MCP 4.3°. Both swung back through the
+commanded pose at about 90 ms, undershot by 1.8°, and settled within ±1° of it by
+about 165 ms (median over strikes; Fig. X(a)). The servo's effort during the strike was small: the peak actuator current
 was 262 mA on average (44 % of the 600 mA goal-current limit) and 318 mA at
 most, so the joint yielded at under half the torque the actuator could have
 applied and recovered without the current limit ever being reached

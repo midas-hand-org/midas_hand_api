@@ -130,9 +130,10 @@ i_pk = int(np.nanargmax(med_pip))
 ax_a.annotate(f"{peak:.1f} $\\pm$ {sd:.1f}°", xy=(float(grid_ms[i_pk]), float(med_pip[i_pk])),
               xytext=(-14, 9.0), fontsize=NOTE, color=INK, va="center", ha="left",
               arrowprops=dict(arrowstyle="-", color=MUTED, lw=0.5))
-rec_ms = (summary.get("recovery_mean_s") or 0.08) * 1000.0
-ax_a.annotate(f"hold regained\nin {rec_ms:.0f} ms", xy=(rec_ms, 0.9), xytext=(rec_ms + 50, 3.6), fontsize=NOTE,
-              color=MUTED, va="center", arrowprops=dict(arrowstyle="-", color=MUTED, lw=0.5))
+# No recovery annotation: recovery_s in strikes.csv is the FIRST re-entry into a
+# 1.15 deg band on the way down (~80 ms), before the -1.8 deg undershoot, so it
+# is not a settling time and would mislabel the trace. Settling (last exit from
+# +/-1 deg, ~165 ms median) is stated in the text instead of on the panel.
 lo = min(-1.5, float(np.nanmin(np.nanmedian(defl["PIP"], axis=0))) - 0.8)
 ax_a.set_xlim(-20, 250)
 ax_a.set_ylim(lo, max(10.4, float(np.nanmax(defl["PIP"])) + 2.5))
@@ -149,10 +150,9 @@ for tr in curr["PIP"]:
 ax_b.plot(grid_ms, np.nanmedian(curr["PIP"], axis=0), color=JOINT_COL["PIP"], lw=1.4)
 ax_b.axhline(limit_ma, color=INK, ls=(0, (4, 2)), lw=0.8)
 ax_b.text(245, limit_ma - 15, f"{limit_ma:.0f} mA limit", ha="right", va="top", fontsize=NOTE, color=INK)
-pk_mean = summary.get("peak_current_mean_ma") or 0.0
-pk_max = summary.get("peak_current_max_ma") or 0.0
-ax_b.text(245, 0.66 * limit_ma, f"peak {pk_mean:.0f} mA mean,\n{pk_mean / limit_ma * 100:.0f}% of the limit",
-          ha="right", va="center", fontsize=NOTE, color=MUTED)
+# The peak-current numbers (262 mA mean, 44 % of the limit) are stated in the
+# text rather than on the panel: the dashed limit and the curve below it already
+# carry the point, and a second annotation crowds a 1.7 in wide axis.
 ax_b.set_xlim(-20, 250)
 ax_b.set_ylim(0, limit_ma * 1.1)
 ax_b.set_xticks([0, 100, 200])

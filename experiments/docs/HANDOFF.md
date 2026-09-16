@@ -126,9 +126,9 @@ always pass these nine directories explicitly (the exact list is in §9).
 
 **17,028 cycles in 12.00 h. Completed, zero operator interventions, zero thermal
 pauses, zero hardware errors.** 3.3× arXiv v1's 5,143 cycles. Note `campaign.py`
-prints "interventions 1 incident (TACTILE_RECONNECT×9)": those nine are
-*automatic* driver re-syncs, not operator interventions. Keep the distinction in
-the paper text.
+prints "interventions 1 incident (TACTILE_RECONNECT×9)": those nine are tactile
+*frame drops* that the driver re-established automatically, not operator
+interventions. The paper calls them "tactile frame drops"; keep that wording.
 
 Conditions: taught grasp on a closed cardboard box grasped across a corner,
 −0.10 rad preload, 0.20 s press, 2.5 s period (24 cycles/min), mode 5 at 600 mA,
@@ -188,7 +188,7 @@ indicator on the same tab, so mm-to-mm comparison is fair).
 |---|---|---|---|---|---|
 | index | 6.7 / 20.1 | 4.1 / 12.3 | 0.61 | 0.370, < 0.001 | **0.72** |
 | middle | 10.1 / 30.3 | 6.7 / 20.1 | 0.67 | 0.443, < 0.001 | **0.79** |
-| thumb | 16.2 / 48.7 | 6.8 / 20.3 | 0.42 | 0.174, < 0.001 | **0.49** |
+| thumb | 8.5 / **25.6** (operator re-verified 2026-09-15; workbook still reads 16.2 / 48.7, applied as a derived-value override in `fig_reliability_icra.py`) | 6.8 / 20.3 | 0.42 | 0.174, < 0.001 | **0.49** |
 | ring | **357 / 1071 — unusable** | 6.2 / 18.5 | — | — | — |
 | ring, post-impact vs post-endurance | 6.2 / 18.5 → 7.4 / 22.1 | | 1.20 | 1.435, 0.074 | 1.41 (not resolved; growth ≤ 41 % not excluded) |
 
@@ -294,7 +294,7 @@ required, not decorative**.
 
 | panel | argues | data | notes |
 |---|---|---|---|
-| (a) Thermal equilibrium in 1 h, zero interventions | hand is thermally stable; comms held | `temp_max_c` line, min–max band over 13 motors; rug of the 9 `TACTILE_RECONNECT` events; text: 9 re-syncs, 1 cycle lost, bus 0 errors | a flat zero gets a text line, not a panel |
+| (a) Thermal equilibrium in 1 h, zero interventions | hand is thermally stable; comms held | `temp_max_c` line, min–max band over 13 motors; rug of the 9 `TACTILE_RECONNECT` events, labelled "tactile frame drops" in the figure; text: 9 frame dropss, 1 cycle lost, bus 0 errors | a flat zero gets a text line, not a panel |
 | (b) Servo tracking unchanged to encoder resolution | actuators still go where told | `open_err_max_rad` rolling median W = 400; band ± 1 count | **TODO relabel ylabel "worst joint, unloaded"** and say "max over 13 joints" in the caption — it is one joint (m02), not a per-finger quantity. It is *not* the wear claim |
 | (c) Fingers reach deeper with less effort | the object yielded; hand-side change bounded | three series ÷ own hour-1 median × 100: `closed_err_rms_rad` −14 %, `cur_hold_mean_ma` −13 %, middle Fz/(\|m07\|+\|m08\|) −11 % | one axis, in-panel key lower-left; caption must define `cur_hold_mean_ma` as mean \|I\| over 13 motors |
 | (d) Grasp force follows the object relaxing | force decline is the box | `fz_sum_n_*` rolling median, absolute N; SLS fit on middle; F∞ dotted | **axis label must say the scale is uncalibrated until §6 is resolved**; caption defines Fz (baseline-corrected, clipped, summed over taxels) and notes thumb/finger modules have matched taxel area (§6) |
@@ -441,7 +441,8 @@ runs, `20260907-173702_impact` (30) and `20260907-175210_impact` (8), merged
 into `20260907-173702_impact_pooled`: **30 usable of 38** after `exclusions.yaml`
 (notes 0/1 = miss, peak < 5° = glancing, then the first 30 usable kept because the
 block was planned as N = 30; the 31st usable strike is set aside, not deleted). PIP deflected 6.3 ± 0.6° (max 7.5° of
-12.1° free travel) and returned in ~80 ms; peak current 262 mA mean / 318 max,
+12.1° free travel), swung back through the hold pose at ~90 ms, undershot 1.8°, and
+settled within ±1° by ~165 ms (median); peak current 262 mA mean / 318 max,
 never at the 600 mA clip; no hardware errors. Settled hold pose over the block:
 MCP +0.04 ± 0.07°, PIP +0.27 ± 0.21°, ABD +0.29 ± 0.45°. Condition: P = 800,
 D = 500 (the impact runner does not lower D as the other runners do), mode 5,
